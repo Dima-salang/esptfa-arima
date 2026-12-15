@@ -798,11 +798,24 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         try:
             analysis_document_id = request.data.get("analysis_document_id")
-            activity_name = request.data.get("activity_name")
-            description = request.data.get("description")
+            activity_title = request.data.get("activity_title") or request.data.get(
+                "activity_name"
+            )
+            activity_description = request.data.get(
+                "activity_description"
+            ) or request.data.get("description")
             activity_type = request.data.get("activity_type")
+            topic_id = request.data.get("topic")
 
-            if not all([analysis_document_id, activity_name, description, activity_type]):
+            if not all(
+                [
+                    analysis_document_id,
+                    activity_title,
+                    activity_description,
+                    activity_type,
+                    topic_id,
+                ]
+            ):
                 return Response(
                     {"error": "All fields are required"},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -811,12 +824,18 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             analysis_document = AnalysisDocument.objects.get(
                 pk=analysis_document_id
             )
+            topic = TestTopicMapping.objects.get(
+                pk=topic_id,
+                analysis_document=analysis_document,
+            )
 
             optional_activity = OptionalActivity.objects.create(
                 analysis_document=analysis_document,
-                activity_name=activity_name,
-                description=description,
+                topic=topic,
+                activity_title=activity_title,
+                activity_description=activity_description,
                 activity_type=activity_type,
+                attempt_limit=request.data.get("attempt_limit", 1),
             )
 
             serializer = self.get_serializer(optional_activity)
@@ -826,6 +845,11 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             return Response(
                 {"error": "Analysis document not found"},
                 status=status.HTTP_404_NOT_FOUND,
+            )
+        except TestTopicMapping.DoesNotExist:
+            return Response(
+                {"error": "Topic mapping not found for this analysis document"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
         except Exception as e:
             logger.error(f"Error creating optional activity: {e}")
@@ -872,3 +896,90 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["post"])
     def ai_generate(self, request):
         pass
+
+
+class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAttempt.objects.all()
+    serializer_class = OptionalActivityAttemptSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAttempt.objects.all()
+
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, "student"):
+            serializer.save(student=self.request.user.student)
+        else:
+            serializer.save()
+
+
+class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityQuestion.objects.all()
+    serializer_class = OptionalActivityQuestionSerializer
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
+    def get_queryset(self):
+        queryset = OptionalActivityQuestion.objects.all()
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+
+        if self.request.user.is_superuser:
+            return queryset
+        if hasattr(self.request.user, "student"):
+            return queryset.filter(
+                optional_activity__analysis_document__section=self.request.user.student.section
+            )
+        return queryset.filter(
+            optional_activity__analysis_document__teacher=self.request.user
+        )
+
+
+class OptionalActivityAnswerViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAnswer.objects.all()
+    serializer_class = OptionalActivityAnswerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAnswer.objects.all()
+
+        attempt_id = self.request.query_params.get("optional_activity_attempt_id")
+        if attempt_id:
+            queryset = queryset.filter(optional_activity_attempt_id=attempt_id)
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity_attempt__optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, "student"):
+            serializer.save(student=self.request.user.student)
+        else:
+            serializer.save()
+
