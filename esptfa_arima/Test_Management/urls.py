@@ -37,4 +37,24 @@ router.register(
 router.register(r"predicted-score", PredictedScoreViewSet, basename="predicted-score")
 router.register(r"actual-post-test", ActualPostTestViewSet, basename="actual-post-test")
 router.register(r"analysis-group", AnalysisGroupViewSet, basename="analysis-group")
+router.register(
+    r"optional-activity",
+    OptionalActivityViewSet,
+    basename="optional-activity",
+)
+router.register(
+    r"optional-activity-attempt",
+    OptionalActivityAttemptViewSet,
+    basename="optional-activity-attempt",
+)
+router.register(
+    r"optional-activity-question",
+    OptionalActivityQuestionViewSet,
+    basename="optional-activity-question",
+)
+router.register(
+    r"optional-activity-answer",
+    OptionalActivityAnswerViewSet,
+    basename="optional-activity-answer",
+)
 urlpatterns += router.urls

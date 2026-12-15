@@ -206,3 +206,25 @@ class OptionalActivitySerializer(serializers.ModelSerializer):
     class Meta:
         model = OptionalActivity
         fields = "__all__"
+
+
+class OptionalActivityAttemptSerializer(serializers.ModelSerializer):
+    student_name = serializers.ReadOnlyField(source="student.full_name")
+
+    class Meta:
+        model = OptionalActivityAttempt
+        fields = "__all__"
+
+
+class OptionalActivityQuestionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OptionalActivityQuestion
+        fields = "__all__"
+
+
+class OptionalActivityAnswerSerializer(serializers.ModelSerializer):
+    student_name = serializers.ReadOnlyField(source="student.full_name")
+
+    class Meta:
+        model = OptionalActivityAnswer
+        fields = "__all__"
