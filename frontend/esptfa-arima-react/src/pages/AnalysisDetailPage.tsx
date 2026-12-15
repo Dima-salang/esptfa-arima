@@ -1388,7 +1388,7 @@ export default function AnalysisDetailPage() {
                                                                     <span className="font-black text-emerald-600 text-xl tracking-tighter">
                                                                         {student.actual_score}
                                                                     </span>
-                                                                    <span className="text-[9px] text-slate-400 font-bold uppercase tracking-tighter">Post Test Score / {student.actual_max}</span>
+                                                                    <span className="text-[9px] text-slate-400 font-bold uppercase tracking-tighter">Summative Test Score / {student.actual_max}</span>
                                                                 </div>
                                                             ) : (
                                                                 <span className="text-slate-300 font-medium italic text-xs">Awaiting...</span>

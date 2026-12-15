@@ -295,7 +295,7 @@ class ActualPostTest(models.Model):
     status = models.CharField(max_length=20, null=True, blank=True)
 
     def __str__(self):
-        return f"{self.student.full_name} - Actual Post Test: {self.score}/{self.max_score} - {self.analysis_document.analysis_doc_title}"
+        return f"{self.student.full_name} - Actual Summative Test: {self.score}/{self.max_score} - {self.analysis_document.analysis_doc_title}"
 
     # enforce unique constraint on analysis_document and student
     class Meta:

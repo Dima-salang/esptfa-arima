@@ -434,7 +434,7 @@ export default function StudentAnalysisPage() {
                                                     })()}
                                                 </div>
                                             </div>
-                                            <p className="text-xs font-bold text-indigo-100 opacity-80">Predicted Post Test Achievement</p>
+                                            <p className="text-xs font-bold text-indigo-100 opacity-80">Predicted Summative Test Achievement</p>
                                         </div>
                                     </div>
                                 </div>

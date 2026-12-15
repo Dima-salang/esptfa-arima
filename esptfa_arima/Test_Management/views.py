@@ -292,7 +292,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
                 analysis_document=document, student_id=student
             ).first()
 
-            # Actual Post Test
+            # Actual Summative Test
             actual = ActualPostTest.objects.filter(
                 analysis_document=document, student=student
             ).first()
@@ -360,7 +360,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
                         (actual.score / actual.max_score) * 100, "student"
                     )
                     if actual and actual.max_score
-                    else "No actual post test data available.",
+                    else "No actual Summative Test data available.",
                     "scores": scores_data,
                     "class_averages": FormativeAssessmentStatisticSerializer(
                         fa_stats, many=True
