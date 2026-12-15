@@ -4,6 +4,7 @@
 # Ignore Python bytecode and cache
 __pycache__/
 db.sqlite3
+*/db
 .env
 *.env
 */media/analysis_documents
