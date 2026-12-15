@@ -196,3 +196,13 @@ class AnalysisGroupDetailSerializer(serializers.ModelSerializer):
         model = AnalysisGroup
         fields = "__all__"
         read_only_fields = ["teacher"]
+
+
+"""
+OPTIONAL ACTIVITIES
+"""
+
+class OptionalActivitySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OptionalActivity
+        fields = "__all__"

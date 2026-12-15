@@ -767,3 +767,108 @@ class AnalysisGroupViewSet(viewsets.ModelViewSet):
             return Response(
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+"""
+OPTIONAL ACTIVITIES
+"""
+
+class OptionalActivityViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivity.objects.all()
+    serializer_class = OptionalActivitySerializer
+    permission_classes = [permissions.IsAuthenticated, IsTeacher]
+
+    def get_queryset(self):
+        queryset = OptionalActivity.objects.all()
+
+        if not self.request.user.is_superuser:
+            queryset = queryset.filter(
+                analysis_document__teacher=self.request.user
+            )
+
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if analysis_document_id:
+            queryset = queryset.filter(
+                analysis_document_id=analysis_document_id
+            )
+
+        return queryset
+
+    # create a new optional activity
+    def create(self, request, *args, **kwargs):
+        try:
+            analysis_document_id = request.data.get("analysis_document_id")
+            activity_name = request.data.get("activity_name")
+            description = request.data.get("description")
+            activity_type = request.data.get("activity_type")
+
+            if not all([analysis_document_id, activity_name, description, activity_type]):
+                return Response(
+                    {"error": "All fields are required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            analysis_document = AnalysisDocument.objects.get(
+                pk=analysis_document_id
+            )
+
+            optional_activity = OptionalActivity.objects.create(
+                analysis_document=analysis_document,
+                activity_name=activity_name,
+                description=description,
+                activity_type=activity_type,
+            )
+
+            serializer = self.get_serializer(optional_activity)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        except AnalysisDocument.DoesNotExist:
+            return Response(
+                {"error": "Analysis document not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except Exception as e:
+            logger.error(f"Error creating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def update(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            serializer = self.get_serializer(
+                optional_activity, data=request.data, partial=True
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            return Response(serializer.data)
+        # validation error
+        except serializers.ValidationError as ve:
+            return Response(
+                {"error": ve.detail}, status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Error updating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            optional_activity.delete()
+            return Response(
+                {"message": "Optional activity deleted successfully"},
+                status=status.HTTP_204_NO_CONTENT,
+            )
+        except Exception as e:
+            logger.error(f"Error deleting optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    # ai generate optional activities
+    # TODO
+    @action(detail=False, methods=["post"])
+    def ai_generate(self, request):
+        pass
