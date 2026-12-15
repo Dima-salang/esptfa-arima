@@ -73,10 +73,10 @@ class AnalysisDocServiceTest(TestCase):
         self.assertEqual(TestTopicMapping.objects.filter(analysis_document=doc).count(), 2)
         self.assertEqual(FormativeAssessmentScore.objects.filter(analysis_document=doc).count(), 4)
         
-        # Verify specific score calculation (75% of 50 = 37.5)
+        # Verify specific score calculation (70% of 50 = 35)
         score1 = FormativeAssessmentScore.objects.filter(student_id=self.student1, test_number="1").first()
         self.assertEqual(score1.score, 45)
-        self.assertEqual(score1.passing_threshold, 37.5)
+        self.assertEqual(score1.passing_threshold, 35.0)
         self.assertIsNotNone(score1.topic_mapping)
 
     def test_create_topics_and_mappings(self):
