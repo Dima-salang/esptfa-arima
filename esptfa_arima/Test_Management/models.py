@@ -397,8 +397,11 @@ class OptionalActivityAnswer(models.Model):
     optional_activity_question = models.ForeignKey(
         OptionalActivityQuestion, on_delete=models.CASCADE, related_name="question_answers"
     )
-    student = models.ForeignKey(Student, on_delete=models.CASCADE)
-
+    optional_activity_attempt = models.ForeignKey(
+        OptionalActivityAttempt, on_delete=models.CASCADE, related_name="attempt_answers")
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="student_answers"
+    )
     answer_text = models.TextField(null=True, blank=True)  # for short answer questions
     answer_choice = models.TextField(null=True, blank=True)  # for multiple choice questions
     score_awarded = models.FloatField(null=True, blank=True)
