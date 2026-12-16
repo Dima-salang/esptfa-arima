@@ -392,6 +392,40 @@ class OptionalActivityQuestion(models.Model):
     class Meta:
         ordering = ["-question_id"]
 
+
+class OptionalActivityGenerationJob(models.Model):
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    job_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    requested_by = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="optional_activity_generation_jobs",
+    )
+    analysis_document = models.ForeignKey(
+        AnalysisDocument,
+        on_delete=models.CASCADE,
+        related_name="optional_activity_generation_jobs",
+    )
+    request_data = models.JSONField()
+    celery_task_id = models.CharField(max_length=255, null=True, blank=True)
+    status = models.CharField(
+        max_length=12, choices=Status.choices, default=Status.QUEUED, db_index=True
+    )
+    result_activity_ids = models.JSONField(default=list)
+    error_message = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
 class OptionalActivityAnswer(models.Model):
     answer_id = models.AutoField(unique=True, primary_key=True)
     optional_activity_question = models.ForeignKey(

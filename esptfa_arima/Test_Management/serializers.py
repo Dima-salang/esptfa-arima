@@ -222,6 +222,55 @@ class OptionalActivityQuestionSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
+class OptionalActivityWithQuestionsSerializer(serializers.ModelSerializer):
+    questions = OptionalActivityQuestionSerializer(
+        many=True, read_only=True, source="activity_questions"
+    )
+
+    class Meta:
+        model = OptionalActivity
+        fields = (
+            "optional_activity_id",
+            "analysis_document",
+            "topic",
+            "activity_title",
+            "activity_description",
+            "activity_type",
+            "attempt_limit",
+            "created_at",
+            "updated_at",
+            "questions",
+        )
+
+
+class OptionalActivityGenerationRequestSerializer(serializers.Serializer):
+    analysis_document_id = serializers.IntegerField(min_value=1)
+    topic_mapping_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), allow_empty=False
+    )
+    activity_type = serializers.ChoiceField(
+        choices=(("remedial", "Remedial"), ("optional", "Optional"))
+    )
+    question_count_per_topic = serializers.IntegerField(
+        min_value=1, max_value=20, default=5
+    )
+    attempt_limit = serializers.IntegerField(min_value=1, default=1)
+    teacher_instructions = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=1000,
+        default=None,
+    )
+
+    def validate_topic_mapping_ids(self, topic_mapping_ids):
+        if len(topic_mapping_ids) != len(set(topic_mapping_ids)):
+            raise serializers.ValidationError(
+                "Each topic mapping may only be included once."
+            )
+        return topic_mapping_ids
+
+
 class OptionalActivityAnswerSerializer(serializers.ModelSerializer):
     student_name = serializers.ReadOnlyField(source="student.full_name")
 

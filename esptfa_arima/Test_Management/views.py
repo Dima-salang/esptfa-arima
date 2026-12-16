@@ -12,8 +12,10 @@ from django.views.generic import ListView, DetailView
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.db.models import Avg, Max, Min, F, ExpressionWrapper, FloatField
 import logging
+from typing import TypedDict, cast
 from django.db import transaction
 from django.core.files.base import ContentFile
+from django.utils import timezone
 from utils.decorators.decorators import teacher_required
 from utils.mixins.mixins import TeacherRequiredMixin
 from utils.insights import get_visualization_insights, get_gemini_insights
@@ -35,6 +37,24 @@ from .services.analysis_doc_service import (
 )
 from django_filters.rest_framework import DjangoFilterBackend
 from enum import Enum
+
+from celery import Task
+from celery.exceptions import CeleryError
+from kombu.exceptions import OperationalError
+from rest_framework.reverse import reverse
+from rest_framework.views import APIView
+
+from .tasks import generate_optional_activity_job
+from Test_Management.prompt_template import ActivityType
+
+
+class OptionalActivityGenerationRequestData(TypedDict):
+    analysis_document_id: int
+    topic_mapping_ids: list[int]
+    activity_type: ActivityType
+    question_count_per_topic: int
+    attempt_limit: int
+    teacher_instructions: str | None
 
 
 # enum for intervention
@@ -891,11 +911,123 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-    # ai generate optional activities
-    # TODO
     @action(detail=False, methods=["post"])
     def ai_generate(self, request):
-        pass
+        request_serializer = OptionalActivityGenerationRequestSerializer(
+            data=request.data
+        )
+        request_serializer.is_valid(raise_exception=True)
+        request_data = cast(
+            OptionalActivityGenerationRequestData,
+            request_serializer.validated_data,
+        )
+
+        analysis_documents = AnalysisDocument.objects.all()
+        if not request.user.is_superuser:
+            analysis_documents = analysis_documents.filter(
+                teacher_id=request.user.pk
+            )
+        analysis_document = get_object_or_404(
+            analysis_documents, pk=request_data["analysis_document_id"]
+        )
+
+        requested_topic_ids = request_data["topic_mapping_ids"]
+        found_topic_ids = set(
+            TestTopicMapping.objects.filter(
+                analysis_document=analysis_document,
+                mapping_id__in=requested_topic_ids,
+            ).values_list("mapping_id", flat=True)
+        )
+        if found_topic_ids != set(requested_topic_ids):
+            return Response(
+                {"detail": "One or more topics do not belong to this document."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        job = OptionalActivityGenerationJob.objects.create(
+            requested_by=request.user,
+            analysis_document=analysis_document,
+            request_data=dict(request_data),
+        )
+        try:
+            cast(Task, generate_optional_activity_job).delay(str(job.job_id))
+        except (CeleryError, OperationalError):
+            logger.exception(
+                "Could not queue optional activity generation job %s.", job.job_id
+            )
+            job.status = OptionalActivityGenerationJob.Status.FAILED
+            job.error_message = (
+                "The background worker is unavailable. Please try again."
+            )
+            job.completed_at = timezone.now()
+            job.save(
+                update_fields=[
+                    "status",
+                    "error_message",
+                    "completed_at",
+                    "updated_at",
+                ]
+            )
+            return Response(
+                {
+                    "detail": job.error_message,
+                    "job_id": str(job.job_id),
+                    "status_url": reverse(
+                        "optional-activity-generation-status",
+                        kwargs={"job_id": job.job_id},
+                        request=request,
+                    ),
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "job_id": str(job.job_id),
+                "status": job.status,
+                "status_url": reverse(
+                    "optional-activity-generation-status",
+                    kwargs={"job_id": job.job_id},
+                    request=request,
+                ),
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class OptionalActivityGenerationStatusView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsTeacher]
+
+    def get(self, request, job_id):
+        jobs = OptionalActivityGenerationJob.objects.all()
+        if not request.user.is_superuser:
+            jobs = jobs.filter(requested_by=request.user)
+        job = get_object_or_404(jobs, pk=job_id)
+
+        response_data = {
+            "job_id": str(job.job_id),
+            "status": job.status,
+            "error": job.error_message or None,
+            "created_at": job.created_at,
+            "updated_at": job.updated_at,
+            "activities": [],
+        }
+        if job.status == OptionalActivityGenerationJob.Status.COMPLETED:
+            activities_by_id = {
+                activity.pk: activity
+                for activity in OptionalActivity.objects.filter(
+                    pk__in=job.result_activity_ids
+                ).prefetch_related("activity_questions")
+            }
+            response_data["activities"] = OptionalActivityWithQuestionsSerializer(
+                [
+                    activities_by_id[activity_id]
+                    for activity_id in job.result_activity_ids
+                    if activity_id in activities_by_id
+                ],
+                many=True,
+            ).data
+        return Response(response_data)
 
 
 class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
