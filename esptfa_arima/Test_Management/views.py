@@ -15,7 +15,6 @@ import logging
 from typing import TypedDict, cast
 from django.db import transaction
 from django.core.files.base import ContentFile
-from django.utils import timezone
 from utils.decorators.decorators import teacher_required
 from utils.mixins.mixins import TeacherRequiredMixin
 from utils.insights import get_visualization_insights, get_gemini_insights
@@ -38,14 +37,12 @@ from .services.analysis_doc_service import (
 from django_filters.rest_framework import DjangoFilterBackend
 from enum import Enum
 
-from celery import Task
-from celery.exceptions import CeleryError
-from kombu.exceptions import OperationalError
-from rest_framework.reverse import reverse
-from rest_framework.views import APIView
-
-from .tasks import generate_optional_activity_job
+from pydantic import ValidationError as PydanticValidationError
+from AI_Module.errors import AIConfigurationError, AIProviderError
 from Test_Management.prompt_template import ActivityType
+from .services.optional_activity_generation_service import (
+    generate_and_save_optional_activities,
+)
 
 
 class OptionalActivityGenerationRequestData(TypedDict):
@@ -931,103 +928,75 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             analysis_documents, pk=request_data["analysis_document_id"]
         )
 
-        requested_topic_ids = request_data["topic_mapping_ids"]
-        found_topic_ids = set(
-            TestTopicMapping.objects.filter(
+        topic_mappings_by_id = {
+            topic_mapping.mapping_id: topic_mapping
+            for topic_mapping in TestTopicMapping.objects.filter(
                 analysis_document=analysis_document,
-                mapping_id__in=requested_topic_ids,
-            ).values_list("mapping_id", flat=True)
-        )
-        if found_topic_ids != set(requested_topic_ids):
+                mapping_id__in=request_data["topic_mapping_ids"],
+            ).select_related("topic", "topic__subject")
+        }
+        if set(topic_mappings_by_id) != set(request_data["topic_mapping_ids"]):
             return Response(
                 {"detail": "One or more topics do not belong to this document."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        job = OptionalActivityGenerationJob.objects.create(
-            requested_by=request.user,
-            analysis_document=analysis_document,
-            request_data=dict(request_data),
-        )
+        topic_mappings = [
+            topic_mappings_by_id[mapping_id]
+            for mapping_id in request_data["topic_mapping_ids"]
+        ]
         try:
-            cast(Task, generate_optional_activity_job).delay(str(job.job_id))
-        except (CeleryError, OperationalError):
-            logger.exception(
-                "Could not queue optional activity generation job %s.", job.job_id
+            activities = generate_and_save_optional_activities(
+                analysis_document=analysis_document,
+                topic_mappings=topic_mappings,
+                activity_type=request_data["activity_type"],
+                question_count_per_topic=request_data[
+                    "question_count_per_topic"
+                ],
+                attempt_limit=request_data["attempt_limit"],
+                teacher_instructions=request_data["teacher_instructions"],
             )
-            job.status = OptionalActivityGenerationJob.Status.FAILED
-            job.error_message = (
-                "The background worker is unavailable. Please try again."
+        except AIConfigurationError as exc:
+            logger.warning("AI activity generation is not configured: %s", exc)
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-            job.completed_at = timezone.now()
-            job.save(
-                update_fields=[
-                    "status",
-                    "error_message",
-                    "completed_at",
-                    "updated_at",
-                ]
-            )
+        except AIProviderError:
+            logger.exception("AI provider failed to generate optional activities.")
             return Response(
                 {
-                    "detail": job.error_message,
-                    "job_id": str(job.job_id),
-                    "status_url": reverse(
-                        "optional-activity-generation-status",
-                        kwargs={"job_id": job.job_id},
-                        request=request,
-                    ),
+                    "detail": (
+                        "The AI provider could not generate the requested activities."
+                    )
                 },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except (PydanticValidationError, ValueError):
+            logger.exception("AI returned invalid optional activity content.")
+            return Response(
+                {
+                    "detail": (
+                        "The AI returned invalid activity content; nothing was saved."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except Exception:
+            logger.exception("Unexpected failure while generating optional activities.")
+            return Response(
+                {"detail": "Activity generation failed unexpectedly. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
         return Response(
             {
-                "job_id": str(job.job_id),
-                "status": job.status,
-                "status_url": reverse(
-                    "optional-activity-generation-status",
-                    kwargs={"job_id": job.job_id},
-                    request=request,
-                ),
+                "activities": OptionalActivityWithQuestionsSerializer(
+                    activities, many=True
+                ).data
             },
-            status=status.HTTP_202_ACCEPTED,
+            status=status.HTTP_201_CREATED,
         )
-
-
-class OptionalActivityGenerationStatusView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsTeacher]
-
-    def get(self, request, job_id):
-        jobs = OptionalActivityGenerationJob.objects.all()
-        if not request.user.is_superuser:
-            jobs = jobs.filter(requested_by=request.user)
-        job = get_object_or_404(jobs, pk=job_id)
-
-        response_data = {
-            "job_id": str(job.job_id),
-            "status": job.status,
-            "error": job.error_message or None,
-            "created_at": job.created_at,
-            "updated_at": job.updated_at,
-            "activities": [],
-        }
-        if job.status == OptionalActivityGenerationJob.Status.COMPLETED:
-            activities_by_id = {
-                activity.pk: activity
-                for activity in OptionalActivity.objects.filter(
-                    pk__in=job.result_activity_ids
-                ).prefetch_related("activity_questions")
-            }
-            response_data["activities"] = OptionalActivityWithQuestionsSerializer(
-                [
-                    activities_by_id[activity_id]
-                    for activity_id in job.result_activity_ids
-                    if activity_id in activities_by_id
-                ],
-                many=True,
-            ).data
-        return Response(response_data)
 
 
 class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):

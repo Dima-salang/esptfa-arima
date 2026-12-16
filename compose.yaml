@@ -3,6 +3,7 @@
 #
 # Services
 #   web  – Daphne ASGI server (Django + serves compiled React frontend)
+#   redis – Django event-stream backend
 #
 # Usage:
 #   1. Ensure esptfa_arima/.env has DJANGO_SECRET_KEY and
@@ -35,9 +36,7 @@ services:
     env_file:
       - esptfa_arima/.env
     environment:
-      # Explicitly set here in case .env omits it.
       DJANGO_SETTINGS_MODULE: esptfaARIMA.settings_ci
-      CELERY_BROKER_URL: redis://redis:6379/0
     restart: on-failure
     depends_on:
       redis:
@@ -62,32 +61,6 @@ services:
       # User-uploaded media files (MEDIA_ROOT in settings_ci.py).
       - esptfa_arima_media:/app/esptfa_arima/media
       # Rotating log files written by RotatingFileHandler in settings_ci.py.
-      - esptfa_arima_logs:/app/esptfa_arima/logs
-
-  worker:
-    image: esptfa_arima_app
-    env_file:
-      - esptfa_arima/.env
-    environment:
-      DJANGO_SETTINGS_MODULE: esptfaARIMA.settings_ci
-      CELERY_BROKER_URL: redis://redis:6379/0
-    command:
-      [
-        "celery",
-        "-A",
-        "esptfaARIMA",
-        "worker",
-        "--loglevel=info",
-        "--concurrency=2",
-      ]
-    restart: on-failure
-    depends_on:
-      redis:
-        condition: service_healthy
-      web:
-        condition: service_healthy
-    volumes:
-      - sqlite-data:/app/esptfa_arima/db
       - esptfa_arima_logs:/app/esptfa_arima/logs
 
 # ──────────────────────────────────────────────────────────────────

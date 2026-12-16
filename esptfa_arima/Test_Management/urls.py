@@ -1,14 +1,5 @@
-from django.urls import path
 from rest_framework.routers import DefaultRouter
 from .views import *
-
-urlpatterns = [
-    path(
-        "optional-activity-generation/<uuid:job_id>/",
-        OptionalActivityGenerationStatusView.as_view(),
-        name="optional-activity-generation-status",
-    ),
-]
 
 # router for test management
 router = DefaultRouter()
@@ -63,4 +54,4 @@ router.register(
     OptionalActivityAnswerViewSet,
     basename="optional-activity-answer",
 )
-urlpatterns += router.urls
+urlpatterns = router.urls

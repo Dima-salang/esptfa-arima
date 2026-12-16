@@ -83,16 +83,6 @@ MEDIA_URL = "/media/"
 # Media files will be stored in the "media" folder
 MEDIA_ROOT = os.path.join(BASE_DIR, "media")
 
-# CELERY CONFIG
-CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://redis:6379/0")
-CELERY_ACCEPT_CONTENT = ["json"]
-CELERY_TASK_SERIALIZER = "json"
-CELERY_RESULT_SERIALIZER = "json"
-CELERY_TASK_IGNORE_RESULT = True
-CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
-CELERY_WORKER_PREFETCH_MULTIPLIER = 1
-
-
 # Application definition
 
 INSTALLED_APPS = [

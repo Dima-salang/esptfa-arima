@@ -9,15 +9,12 @@ import os
 from django.conf import settings
 from unittest.mock import patch
 from typing import Any, cast
-from celery import Task
 from rest_framework.test import APIClient, APITestCase
-from kombu.exceptions import OperationalError
 from Test_Management.models import (
     TestTopic,
     TestTopicMapping,
     OptionalActivity,
     OptionalActivityQuestion,
-    OptionalActivityGenerationJob,
 )
 from Test_Management.prompt_template import (
     GeneratedActivityQuestion,
@@ -25,7 +22,6 @@ from Test_Management.prompt_template import (
     GeneratedOptionalActivity,
 )
 from AI_Module.errors import AIProviderError
-from Test_Management.tasks import generate_optional_activity_job
 
 
 class OptionalActivityGenerationViewTests(APITestCase):
@@ -90,8 +86,13 @@ class OptionalActivityGenerationViewTests(APITestCase):
             ]
         )
 
-    @patch("Test_Management.views.generate_optional_activity_job.delay")
-    def test_generation_request_queues_job_without_blocking(self, enqueue):
+    @patch(
+        "Test_Management.services.optional_activity_generation_service.generate_structured_response"
+    )
+    def test_generation_request_returns_saved_activities(self, generate_response):
+        generate_response.return_value = self._generated_activities(
+            self.topic_mappings
+        ).model_dump_json()
         response = self._post_generation_request(
             {
                 "analysis_document_id": self.document.pk,
@@ -103,135 +104,26 @@ class OptionalActivityGenerationViewTests(APITestCase):
             }
         )
 
-        self.assertEqual(response.status_code, 202)
-        job = OptionalActivityGenerationJob.objects.get(
-            pk=response.json()["job_id"]
-        )
-        self.assertEqual(job.status, OptionalActivityGenerationJob.Status.QUEUED)
-        enqueue.assert_called_once_with(str(job.job_id))
-        self.assertEqual(OptionalActivity.objects.count(), 0)
-
-    @patch("Test_Management.tasks.generate_structured_response")
-    def test_worker_generates_once_and_status_endpoint_returns_saved_activities(
-        self, generate_response
-    ):
-        generate_response.return_value = self._generated_activities(
-            self.topic_mappings
-        ).model_dump_json()
-        with patch("Test_Management.views.generate_optional_activity_job.delay"):
-            queued_response = self._post_generation_request(
-                {
-                    "analysis_document_id": self.document.pk,
-                    "topic_mapping_ids": [
-                        mapping.mapping_id for mapping in self.topic_mappings
-                    ],
-                    "activity_type": "optional",
-                    "question_count_per_topic": 1,
-                }
-            )
-
-        job_id = queued_response.json()["job_id"]
-        cast(Task, generate_optional_activity_job).run(job_id)
-
-        job = OptionalActivityGenerationJob.objects.get(
-            pk=job_id
-        )
-        self.assertEqual(job.status, OptionalActivityGenerationJob.Status.COMPLETED)
+        self.assertEqual(response.status_code, 201)
         self.assertEqual(OptionalActivity.objects.count(), 2)
         self.assertEqual(OptionalActivityQuestion.objects.count(), 2)
         generate_response.assert_called_once()
 
-        status_response = cast(
-            Any,
-            self.api_client.get(
-                reverse(
-                    "optional-activity-generation-status",
-                    kwargs={"job_id": job.job_id},
-                )
-            ),
-        )
-        self.assertEqual(status_response.status_code, 200)
-        status_data = status_response.json()
-        self.assertEqual(status_data["status"], "completed")
-        self.assertEqual(len(status_data["activities"]), 2)
+        activities = response.json()["activities"]
+        self.assertEqual(len(activities), 2)
         self.assertEqual(
-            [item["topic"] for item in status_data["activities"]],
+            [item["topic"] for item in activities],
             [mapping.mapping_id for mapping in self.topic_mappings],
         )
+        self.assertEqual(len(activities[0]["questions"]), 1)
 
     @patch(
-        "Test_Management.tasks.generate_structured_response",
+        "Test_Management.services.optional_activity_generation_service.generate_structured_response",
         side_effect=AIProviderError("provider error"),
     )
-    def test_worker_failure_is_reported_by_status_endpoint(self, generate_response):
-        with patch("Test_Management.views.generate_optional_activity_job.delay"):
-            queued_response = self._post_generation_request(
-                {
-                    "analysis_document_id": self.document.pk,
-                    "topic_mapping_ids": [self.topic_mappings[0].mapping_id],
-                    "activity_type": "optional",
-                }
-            )
-
-        with self.assertRaises(AIProviderError):
-            cast(Task, generate_optional_activity_job).run(
-                queued_response.json()["job_id"]
-            )
-
-        status_response = cast(
-            Any,
-            self.api_client.get(
-                reverse(
-                    "optional-activity-generation-status",
-                    kwargs={"job_id": queued_response.json()["job_id"]},
-                )
-            ),
-        )
-        self.assertEqual(status_response.status_code, 200)
-        status_data = status_response.json()
-        self.assertEqual(status_data["status"], "failed")
-        self.assertIn("AI provider", status_data["error"])
-        self.assertEqual(OptionalActivity.objects.count(), 0)
-        generate_response.assert_called_once()
-
-    def test_status_endpoint_does_not_expose_another_teachers_job(self):
-        other_user = User.objects.create_user(username="other-teacher")
-        Teacher.objects.create(user_id=other_user)
-        other_document = AnalysisDocument.objects.create(
-            analysis_doc_title="Other assessment",
-            teacher=other_user,
-            section=self.section,
-        )
-        job = OptionalActivityGenerationJob.objects.create(
-            requested_by=other_user,
-            analysis_document=other_document,
-            request_data={
-                "analysis_document_id": other_document.pk,
-                "topic_mapping_ids": [self.topic_mappings[0].mapping_id],
-                "activity_type": "optional",
-                "question_count_per_topic": 5,
-                "attempt_limit": 1,
-                "teacher_instructions": None,
-            },
-        )
-
-        response = cast(
-            Any,
-            self.api_client.get(
-                reverse(
-                    "optional-activity-generation-status",
-                    kwargs={"job_id": job.job_id},
-                )
-            ),
-        )
-
-        self.assertEqual(response.status_code, 404)
-
-    @patch(
-        "Test_Management.views.generate_optional_activity_job.delay",
-        side_effect=OperationalError("broker unavailable"),
-    )
-    def test_unavailable_broker_returns_service_unavailable(self, enqueue):
+    def test_provider_failure_returns_error_without_saving_activities(
+        self, generate_response
+    ):
         response = self._post_generation_request(
             {
                 "analysis_document_id": self.document.pk,
@@ -240,17 +132,14 @@ class OptionalActivityGenerationViewTests(APITestCase):
             }
         )
 
-        self.assertEqual(response.status_code, 503)
-        job = OptionalActivityGenerationJob.objects.get(
-            pk=response.json()["job_id"],
-            requested_by=self.teacher_user,
-        )
-        self.assertEqual(job.status, OptionalActivityGenerationJob.Status.FAILED)
-        enqueue.assert_called_once()
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("AI provider", response.json()["detail"])
+        self.assertEqual(OptionalActivity.objects.count(), 0)
+        generate_response.assert_called_once()
 
-    @patch("Test_Management.views.generate_optional_activity_job.delay")
+    @patch("Test_Management.views.generate_and_save_optional_activities")
     def test_unknown_topic_mapping_is_rejected_without_calling_ai(
-        self, enqueue
+        self, generate_activities
     ):
         response = self._post_generation_request(
             {
@@ -261,7 +150,7 @@ class OptionalActivityGenerationViewTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        enqueue.assert_not_called()
+        generate_activities.assert_not_called()
         self.assertEqual(OptionalActivity.objects.count(), 0)
 
     def test_duplicate_topic_mapping_ids_are_rejected(self):
