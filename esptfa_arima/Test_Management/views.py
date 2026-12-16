@@ -12,6 +12,7 @@ from django.views.generic import ListView, DetailView
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.db.models import Avg, Max, Min, F, ExpressionWrapper, FloatField
 import logging
+from typing import TypedDict, cast
 from django.db import transaction
 from django.core.files.base import ContentFile
 from utils.decorators.decorators import teacher_required
@@ -35,6 +36,22 @@ from .services.analysis_doc_service import (
 )
 from django_filters.rest_framework import DjangoFilterBackend
 from enum import Enum
+
+from pydantic import ValidationError as PydanticValidationError
+from AI_Module.errors import AIConfigurationError, AIProviderError
+from Test_Management.prompt_template import ActivityType
+from .services.optional_activity_generation_service import (
+    generate_and_save_optional_activities,
+)
+
+
+class OptionalActivityGenerationRequestData(TypedDict):
+    analysis_document_id: int
+    topic_mapping_ids: list[int]
+    activity_type: ActivityType
+    question_count_per_topic: int
+    attempt_limit: int
+    teacher_instructions: str | None
 
 
 # enum for intervention
@@ -155,6 +172,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
             for tm in topics_mapping:
                 topics_data.append(
                     {
+                        "mapping_id": tm.mapping_id,
                         "test_number": tm.topic.test_number,
                         "topic_name": tm.topic.topic_name,
                         "max_score": tm.topic.max_score,
@@ -292,7 +310,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
                 analysis_document=document, student_id=student
             ).first()
 
-            # Actual Post Test
+            # Actual Summative Test
             actual = ActualPostTest.objects.filter(
                 analysis_document=document, student=student
             ).first()
@@ -360,7 +378,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
                         (actual.score / actual.max_score) * 100, "student"
                     )
                     if actual and actual.max_score
-                    else "No actual post test data available.",
+                    else "No actual Summative Test data available.",
                     "scores": scores_data,
                     "class_averages": FormativeAssessmentStatisticSerializer(
                         fa_stats, many=True
@@ -767,3 +785,481 @@ class AnalysisGroupViewSet(viewsets.ModelViewSet):
             return Response(
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+"""
+OPTIONAL ACTIVITIES
+"""
+
+class OptionalActivityViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivity.objects.all()
+    serializer_class = OptionalActivitySerializer
+    permission_classes = [permissions.IsAuthenticated, IsTeacher]
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"] and hasattr(
+            self.request.user, "student"
+        ):
+            return [permissions.IsAuthenticated()]
+        return super().get_permissions()
+
+    def get_queryset(self):
+        queryset = OptionalActivity.objects.all()
+
+        if hasattr(self.request.user, "student"):
+            queryset = queryset.filter(
+                activity_type="remedial",
+                analysis_document__section=self.request.user.student.section,
+            )
+        elif not self.request.user.is_superuser:
+            queryset = queryset.filter(
+                analysis_document__teacher=self.request.user
+            )
+
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if analysis_document_id:
+            queryset = queryset.filter(
+                analysis_document_id=analysis_document_id
+            )
+        activity_type = self.request.query_params.get("activity_type")
+        if activity_type in {"remedial", "optional"}:
+            queryset = queryset.filter(activity_type=activity_type)
+
+        return queryset
+
+    # create a new optional activity
+    def create(self, request, *args, **kwargs):
+        try:
+            analysis_document_id = request.data.get("analysis_document_id")
+            activity_title = request.data.get("activity_title") or request.data.get(
+                "activity_name"
+            )
+            activity_description = request.data.get(
+                "activity_description"
+            ) or request.data.get("description")
+            activity_type = request.data.get("activity_type")
+            topic_id = request.data.get("topic")
+
+            if not all(
+                [
+                    analysis_document_id,
+                    activity_title,
+                    activity_description,
+                    activity_type,
+                    topic_id,
+                ]
+            ):
+                return Response(
+                    {"error": "All fields are required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            analysis_document = AnalysisDocument.objects.get(
+                pk=analysis_document_id
+            )
+            topic = TestTopicMapping.objects.get(
+                pk=topic_id,
+                analysis_document=analysis_document,
+            )
+
+            optional_activity = OptionalActivity.objects.create(
+                analysis_document=analysis_document,
+                topic=topic,
+                activity_title=activity_title,
+                activity_description=activity_description,
+                activity_type=activity_type,
+                attempt_limit=request.data.get("attempt_limit", 1),
+            )
+
+            serializer = self.get_serializer(optional_activity)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        except AnalysisDocument.DoesNotExist:
+            return Response(
+                {"error": "Analysis document not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except TestTopicMapping.DoesNotExist:
+            return Response(
+                {"error": "Topic mapping not found for this analysis document"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as e:
+            logger.error(f"Error creating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def update(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            serializer = self.get_serializer(
+                optional_activity, data=request.data, partial=True
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            return Response(serializer.data)
+        # validation error
+        except serializers.ValidationError as ve:
+            return Response(
+                {"error": ve.detail}, status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Error updating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            optional_activity.delete()
+            return Response(
+                {"message": "Optional activity deleted successfully"},
+                status=status.HTTP_204_NO_CONTENT,
+            )
+        except Exception as e:
+            logger.error(f"Error deleting optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=["post"])
+    def ai_generate(self, request):
+        request_serializer = OptionalActivityGenerationRequestSerializer(
+            data=request.data
+        )
+        request_serializer.is_valid(raise_exception=True)
+        request_data = cast(
+            OptionalActivityGenerationRequestData,
+            request_serializer.validated_data,
+        )
+
+        analysis_documents = AnalysisDocument.objects.all()
+        if not request.user.is_superuser:
+            analysis_documents = analysis_documents.filter(
+                teacher_id=request.user.pk
+            )
+        analysis_document = get_object_or_404(
+            analysis_documents, pk=request_data["analysis_document_id"]
+        )
+
+        topic_mappings_by_id = {
+            topic_mapping.mapping_id: topic_mapping
+            for topic_mapping in TestTopicMapping.objects.filter(
+                analysis_document=analysis_document,
+                mapping_id__in=request_data["topic_mapping_ids"],
+            ).select_related("topic", "topic__subject")
+        }
+        if set(topic_mappings_by_id) != set(request_data["topic_mapping_ids"]):
+            return Response(
+                {"detail": "One or more topics do not belong to this document."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        topic_mappings = [
+            topic_mappings_by_id[mapping_id]
+            for mapping_id in request_data["topic_mapping_ids"]
+        ]
+        try:
+            activities = generate_and_save_optional_activities(
+                analysis_document=analysis_document,
+                topic_mappings=topic_mappings,
+                activity_type=request_data["activity_type"],
+                question_count_per_topic=request_data[
+                    "question_count_per_topic"
+                ],
+                attempt_limit=request_data["attempt_limit"],
+                teacher_instructions=request_data["teacher_instructions"],
+            )
+        except AIConfigurationError as exc:
+            logger.warning("AI activity generation is not configured: %s", exc)
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except AIProviderError:
+            logger.exception("AI provider failed to generate optional activities.")
+            return Response(
+                {
+                    "detail": (
+                        "The AI provider could not generate the requested activities."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except (PydanticValidationError, ValueError):
+            logger.exception("AI returned invalid optional activity content.")
+            return Response(
+                {
+                    "detail": (
+                        "The AI returned invalid activity content; nothing was saved."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except Exception:
+            logger.exception("Unexpected failure while generating optional activities.")
+            return Response(
+                {"detail": "Activity generation failed unexpectedly. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "activities": OptionalActivityWithQuestionsSerializer(
+                    activities, many=True
+                ).data
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAttempt.objects.all()
+    serializer_class = OptionalActivityAttemptSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve", "create", "submit"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAttempt.objects.all()
+
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if analysis_document_id:
+            queryset = queryset.filter(
+                optional_activity__analysis_document_id=analysis_document_id
+            )
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def create(self, request, *args, **kwargs):
+        if not hasattr(request.user, "student"):
+            return Response(
+                {"detail": "Only students can start an activity attempt."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        with transaction.atomic():
+            activity = get_object_or_404(
+                OptionalActivity.objects.select_for_update().filter(
+                    activity_type="remedial",
+                    analysis_document__section=request.user.student.section,
+                ),
+                pk=request.data.get("optional_activity"),
+            )
+            unfinished_attempt = OptionalActivityAttempt.objects.filter(
+                optional_activity=activity,
+                student=request.user.student,
+                score__isnull=True,
+            ).first()
+            if unfinished_attempt:
+                return Response(
+                    self.get_serializer(unfinished_attempt).data,
+                    status=status.HTTP_200_OK,
+                )
+
+            attempt_count = OptionalActivityAttempt.objects.filter(
+                optional_activity=activity,
+                student=request.user.student,
+            ).count()
+            if attempt_count >= activity.attempt_limit:
+                return Response(
+                    {"detail": "You have reached the attempt limit for this activity."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            attempt = OptionalActivityAttempt.objects.create(
+                optional_activity=activity,
+                student=request.user.student,
+            )
+        return Response(
+            self.get_serializer(attempt).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        if not hasattr(request.user, "student"):
+            return Response(
+                {"detail": "Only students can submit an activity attempt."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        attempt = self.get_object()
+        if attempt.score is not None:
+            return Response(
+                {"detail": "This attempt has already been submitted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        answers = request.data.get("answers")
+        if not isinstance(answers, list):
+            return Response(
+                {"answers": "A list of answers is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        questions = list(
+            OptionalActivityQuestion.objects.filter(
+                optional_activity=attempt.optional_activity
+            )
+        )
+        if not questions:
+            return Response(
+                {"detail": "This activity does not have any questions yet."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        question_by_id = {question.question_id: question for question in questions}
+        answer_by_id = {}
+        for answer in answers:
+            if not isinstance(answer, dict):
+                return Response(
+                    {"answers": "Each answer must be an object."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            question_id = answer.get("question_id")
+            if type(question_id) is not int:
+                return Response(
+                    {"answers": "Each answer must include a valid question ID."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if question_id not in question_by_id or question_id in answer_by_id:
+                return Response(
+                    {"answers": "Answers must include each activity question once."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            answer_by_id[question_id] = answer
+
+        if set(answer_by_id) != set(question_by_id):
+            return Response(
+                {"answers": "Please answer every question before submitting."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        saved_answers = []
+        total_score = 0
+        for question in questions:
+            answer = answer_by_id[question.question_id]
+            if question.question_type == "short_answer":
+                submitted_answer = answer.get("answer_text", "")
+                if not isinstance(submitted_answer, str) or not submitted_answer.strip():
+                    return Response(
+                        {"answers": "Enter a response for each written question."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                submitted_answer = answer.get("answer_choice", "")
+                if not isinstance(submitted_answer, str):
+                    return Response(
+                        {"answers": "Choose an option for each question."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                valid_choices = question.question_choices or (
+                    ["True", "False"] if question.question_type == "true_false" else []
+                )
+                if submitted_answer not in valid_choices:
+                    return Response(
+                        {"answers": "Choose one of the listed options."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            is_correct = str(submitted_answer).strip().casefold() == str(
+                question.correct_answer
+            ).strip().casefold()
+            score_awarded = question.max_score if is_correct else 0
+            total_score += score_awarded
+            saved_answers.append(
+                OptionalActivityAnswer(
+                    optional_activity_question=question,
+                    optional_activity_attempt=attempt,
+                    student=request.user.student,
+                    answer_text=answer.get("answer_text"),
+                    answer_choice=answer.get("answer_choice"),
+                    score_awarded=score_awarded,
+                    is_correct=is_correct,
+                )
+            )
+
+        with transaction.atomic():
+            OptionalActivityAnswer.objects.bulk_create(saved_answers)
+            attempt.score = total_score
+            attempt.save(update_fields=["score", "updated_at"])
+
+        return Response(self.get_serializer(attempt).data)
+
+class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityQuestion.objects.all()
+    serializer_class = OptionalActivityQuestionSerializer
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
+    def get_queryset(self):
+        queryset = OptionalActivityQuestion.objects.all()
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+
+        if self.request.user.is_superuser:
+            return queryset
+        if hasattr(self.request.user, "student"):
+            return queryset.filter(
+                optional_activity__analysis_document__section=self.request.user.student.section,
+                optional_activity__activity_type="remedial",
+            )
+        return queryset.filter(
+            optional_activity__analysis_document__teacher=self.request.user
+        )
+
+
+class OptionalActivityAnswerViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAnswer.objects.all()
+    serializer_class = OptionalActivityAnswerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAnswer.objects.all()
+
+        attempt_id = self.request.query_params.get("optional_activity_attempt_id")
+        if attempt_id:
+            queryset = queryset.filter(optional_activity_attempt_id=attempt_id)
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity_attempt__optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, "student"):
+            serializer.save(student=self.request.user.student)
+        else:
+            serializer.save()
+

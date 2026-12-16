@@ -54,6 +54,7 @@ EVENTSTREAM_REDIS = {
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
+AI_MODEL_ENCRYPTION_KEY = os.getenv("AI_MODEL_ENCRYPTION_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -82,13 +83,6 @@ MEDIA_URL = "/media/"
 # Media files will be stored in the "media" folder
 MEDIA_ROOT = os.path.join(BASE_DIR, "media")
 
-# CELERY CONFIG
-# Redis as message broker
-CELERY_BROKER_URL = "redis://redis:6379/0"
-CELERY_ACCEPT_CONTENT = ["json"]
-CELERY_TASK_SERIALIZER = "json"
-
-
 # Application definition
 
 INSTALLED_APPS = [
@@ -108,6 +102,7 @@ INSTALLED_APPS = [
     "arima_model",
     "Test_Management",
     "Authentication",
+    "AI_Module",
 ]
 
 MIDDLEWARE = [
@@ -193,6 +188,9 @@ AUTH_PASSWORD_VALIDATORS = [
 
 
 ROTATING_FILE_HANDLER = "logging.handlers.RotatingFileHandler"
+LOG_DIRECTORY = BASE_DIR / "logs"
+for log_subdirectory in ("django", "arima"):
+    (LOG_DIRECTORY / log_subdirectory).mkdir(parents=True, exist_ok=True)
 
 LOGGING = {
     "version": 1,
@@ -216,7 +214,7 @@ LOGGING = {
         "file": {
             "level": "DEBUG",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/django/django_logs.log"),
+            "filename": LOG_DIRECTORY / "django" / "django_logs.log",
             "maxBytes": 1024 * 1024 * 5,  # 5 MB
             "backupCount": 3,
             "delay": True,
@@ -225,7 +223,7 @@ LOGGING = {
         "file_INFO": {
             "level": "INFO",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/django/django_info_logs.log"),
+            "filename": LOG_DIRECTORY / "django" / "django_info_logs.log",
             "maxBytes": 1024 * 1024 * 5,  # 5 MB
             "backupCount": 2,
             "delay": True,
@@ -234,7 +232,7 @@ LOGGING = {
         "file_arima_model": {
             "level": "DEBUG",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/arima/arima_model_logs.log"),
+            "filename": LOG_DIRECTORY / "arima" / "arima_model_logs.log",
             "formatter": "verbose",
             "delay": True,
             "maxBytes": 1024 * 1024 * 5,  # 5 MB

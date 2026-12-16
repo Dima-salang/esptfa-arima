@@ -83,6 +83,7 @@ import {
     Layers,
     Trophy,
     LifeBuoy,
+    BookOpenCheck,
 } from "lucide-react";
 import ActualPostTestUploadModal from "@/components/ActualPostTestUploadModal";
 import {
@@ -492,6 +493,12 @@ export default function AnalysisDetailPage() {
                         </div>
                     </div>
                     <div className="flex items-center gap-3">
+                        <Link to={`/dashboard/analysis/${docId}/activities`}>
+                            <Button variant="outline" className="rounded-xl font-bold">
+                                <BookOpenCheck className="mr-2 h-4 w-4" />
+                                Remedial activities
+                            </Button>
+                        </Link>
                         <ActualPostTestUploadModal
                             analysisDocumentId={Number(docId)}
                             students={data.student_performance}
@@ -1311,7 +1318,7 @@ export default function AnalysisDetailPage() {
                                                                     <span className="font-black text-emerald-600 text-xl tracking-tighter">
                                                                         {student.actual_score}
                                                                     </span>
-                                                                    <span className="text-[9px] text-slate-400 font-bold uppercase tracking-tighter">Post Test Score / {student.actual_max}</span>
+                                                                    <span className="text-[9px] text-slate-400 font-bold uppercase tracking-tighter">Summative Test Score / {student.actual_max}</span>
                                                                 </div>
                                                             ) : (
                                                                 <span className="text-slate-300 font-medium italic text-xs">Awaiting...</span>

@@ -19,6 +19,9 @@ import UserManagement from "./pages/UserManagement";
 import StudentDashboard from "./pages/StudentDashboard";
 import StudentImportPage from "./pages/StudentImportPage";
 import AdminDataManagement from "./pages/AdminDataManagement";
+import AdminAIModelsPage from "./pages/AdminAIModelsPage";
+import RemedialActivitiesPage from "./pages/RemedialActivitiesPage";
+import StudentActivitiesPage from "./pages/StudentActivitiesPage";
 import DashboardLayout from "@/components/DashboardLayout";
 import AllStudentsPage from "./pages/AllStudentsPage";
 import AllTeachersPage from "./pages/AllTeachersPage";
@@ -116,6 +119,24 @@ function App() {
             element={
               <RoleRoute allowedRoles={["ADMIN", "TEACHER", "STUDENT"]}>
                 <StudentAnalysisPage />
+              </RoleRoute>
+            }
+          />
+
+          <Route
+            path="activities"
+            element={
+              <RoleRoute allowedRoles={["STUDENT"]}>
+                <StudentActivitiesPage />
+              </RoleRoute>
+            }
+          />
+
+          <Route
+            path="analysis/:docId/activities"
+            element={
+              <RoleRoute allowedRoles={["ADMIN", "TEACHER"]}>
+                <RemedialActivitiesPage />
               </RoleRoute>
             }
           />
@@ -249,6 +270,15 @@ function App() {
             element={
               <RoleRoute allowedRoles={["ADMIN"]}>
                 <AdminDataManagement />
+              </RoleRoute>
+            }
+          />
+
+          <Route
+            path="ai-models"
+            element={
+              <RoleRoute allowedRoles={["ADMIN"]}>
+                <AdminAIModelsPage />
               </RoleRoute>
             }
           />
