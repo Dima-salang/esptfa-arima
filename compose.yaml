@@ -5,7 +5,8 @@
 #   web  – Daphne ASGI server (Django + serves compiled React frontend)
 #
 # Usage:
-#   1. Ensure esptfa_arima/.env exists with at least DJANGO_SECRET_KEY set.
+#   1. Ensure esptfa_arima/.env has DJANGO_SECRET_KEY and
+#      AI_MODEL_ENCRYPTION_KEY set.
 #   2. docker compose up --build
 
 services:
