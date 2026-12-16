@@ -16,7 +16,7 @@ class GoogleAIProvider(AIProviderInterface):
         """
         Generates text using the Google AI model based on the provided parameters.
         """
-        response = self.client.generate_content(
+        response = self.client.models.generate_content( 
             model=self.model_name, 
             contents=params.prompt,
             config=types.GenerateContentConfig(
@@ -27,7 +27,7 @@ class GoogleAIProvider(AIProviderInterface):
 
         # validate the response
         try:
-            response = params.output_shape.model_validate_json(response.text)
+            response = params.output_shape.model_validate_json(response.model_dump_json())
         except pydantic.ValidationError as e:
             raise OutputShapeValidationError(f"Response validation failed. Please try again.")
         
