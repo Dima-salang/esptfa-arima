@@ -13,7 +13,7 @@ import {
     TabsTrigger,
 } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
-import { Plus, Pencil, Trash2, Search } from "lucide-react";
+import { Plus, Pencil, Trash2, Search, Download, Upload, Database, RotateCcw, Save, ShieldAlert, History } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import {
     Table,
@@ -50,8 +50,14 @@ import {
     updateTopic,
     deleteTopic,
     getAllTeachers,
+    createLocalBackup,
+    listLocalBackups,
+    restoreLocalBackup,
+    deleteLocalBackup,
+    importBackupFile,
+    getExportBackupUrl,
 } from "@/lib/api-admin";
-import type { Subject, Section, Quarter, Topic, Teacher } from "@/lib/api-admin";
+import type { Subject, Section, Quarter, Topic, Teacher, LocalBackup } from "@/lib/api-admin";
 import { toast } from "sonner";
 import {
     Select,
@@ -79,6 +85,7 @@ export default function AdminDataManagement() {
                     <TabsTrigger value="quarters" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground transition-all">Quarters</TabsTrigger>
                     <TabsTrigger value="sections" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground transition-all">Sections</TabsTrigger>
                     <TabsTrigger value="topics" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground transition-all">Topics</TabsTrigger>
+                    <TabsTrigger value="backup" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground transition-all">Backup & Restore</TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="subjects" className="space-y-4 focus-visible:outline-none focus-visible:ring-0">
@@ -92,6 +99,9 @@ export default function AdminDataManagement() {
                 </TabsContent>
                 <TabsContent value="topics" className="space-y-4 focus-visible:outline-none focus-visible:ring-0">
                     <TopicManager />
+                </TabsContent>
+                <TabsContent value="backup" className="space-y-4 focus-visible:outline-none focus-visible:ring-0">
+                    <BackupManager />
                 </TabsContent>
             </Tabs>
         </div>
@@ -890,12 +900,310 @@ function TopicManager() {
                             </div>
                         </div>
                     </div>
-                    <DialogFooter>
+                     <DialogFooter>
                         <Button variant="outline" onClick={() => setIsDialogOpen(false)}>Cancel</Button>
                         <Button onClick={handleSubmit}>{editingItem ? 'Save Changes' : 'Create Topic'}</Button>
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
         </Card>
+    );
+}
+
+function BackupManager() {
+    const [backups, setBackups] = useState<LocalBackup[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [newLabel, setNewLabel] = useState("");
+    const [isSaving, setIsSaving] = useState(false);
+    const [isUploading, setIsUploading] = useState(false);
+    const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+    const [selectedBackup, setSelectedBackup] = useState<LocalBackup | null>(null);
+
+    const fetchBackups = async () => {
+        setLoading(true);
+        try {
+            const data = await listLocalBackups();
+            setBackups(data);
+        } catch (error) {
+            console.error("Error listing backups:", error);
+            toast.error("Failed to load saved database files.");
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        fetchBackups();
+    }, []);
+
+    const handleCreateBackup = async () => {
+        setIsSaving(true);
+        try {
+            await createLocalBackup(newLabel);
+            toast.success("Restore point saved successfully on the server.");
+            setNewLabel("");
+            fetchBackups();
+        } catch (error) {
+            console.error("Error creating backup:", error);
+            toast.error("Failed to save the restore point.");
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const handleRestoreLocal = async (backup: LocalBackup) => {
+        setSelectedBackup(backup);
+        setIsConfirmOpen(true);
+    };
+
+    const confirmRestore = async () => {
+        if (!selectedBackup) return;
+        setIsConfirmOpen(false);
+        const promise = restoreLocalBackup(selectedBackup.filename);
+        toast.promise(promise, {
+            loading: "Restoring database to selected version...",
+            success: "Database restored successfully! Refreshing dashboard...",
+            error: "Failed to restore database version."
+        });
+
+        try {
+            await promise;
+            setTimeout(() => {
+                globalThis.location.reload();
+            }, 1500);
+        } catch (error) {
+            console.error(error);
+        }
+    };
+
+    const handleDeleteLocal = async (filename: string) => {
+        if (!confirm("Are you sure you want to delete this saved backup? This cannot be undone.")) return;
+        try {
+            await deleteLocalBackup(filename);
+            toast.success("Saved backup deleted successfully.");
+            fetchBackups();
+        } catch (error) {
+            console.error("Error deleting backup:", error);
+            toast.error("Failed to delete saved backup.");
+        }
+    };
+
+    const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        if (!file.name.endsWith('.db')) {
+            toast.error("Please upload a valid database file ending with .db");
+            return;
+        }
+
+        if (!confirm("Warning: Uploading this file will completely replace your current system data (students, grades, subjects). Are you sure you want to continue?")) {
+            e.target.value = "";
+            return;
+        }
+
+        setIsUploading(true);
+        try {
+            await importBackupFile(file);
+            toast.success("Database file uploaded and restored successfully! Reloading...");
+            setTimeout(() => {
+                globalThis.location.reload();
+            }, 1500);
+        } catch (error) {
+            console.error("Error uploading file:", error);
+            toast.error("Failed to load state from the uploaded file. Ensure it is a valid database backup file.");
+        } finally {
+            setIsUploading(false);
+            e.target.value = "";
+        }
+    };
+
+    const formatBytes = (bytes: number) => {
+        if (bytes === 0) return '0 Bytes';
+        const k = 1024;
+        const dm = 2;
+        const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+    };
+
+    return (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            {/* Left side: Back up / Restore Actions */}
+            <div className="space-y-6 lg:col-span-1">
+                <Card className="border-none shadow-premium-sm bg-gradient-to-br from-indigo-500/5 to-purple-500/5 border border-indigo-500/10">
+                    <CardHeader>
+                        <CardTitle className="flex items-center gap-2 text-indigo-900">
+                            <Save className="h-5 w-5 text-indigo-600" />
+                            Create a Restore Point
+                        </CardTitle>
+                        <CardDescription className="text-slate-600 text-xs">
+                            Save a copy of your current system state so you can go back to it anytime.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-4">
+                        <div className="space-y-2">
+                            <Label htmlFor="backup-label" className="text-xs font-bold text-slate-700">Restore Point Name</Label>
+                            <Input
+                                id="backup-label"
+                                placeholder="e.g. Before Importing Students"
+                                value={newLabel}
+                                onChange={(e) => setNewLabel(e.target.value)}
+                                className="rounded-xl border-slate-200 focus-visible:ring-indigo-500 bg-white"
+                            />
+                        </div>
+                        <Button 
+                            onClick={handleCreateBackup} 
+                            disabled={isSaving} 
+                            className="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-md transition-all flex items-center justify-center gap-2"
+                        >
+                            <Save className="h-4 w-4" />
+                            {isSaving ? "Saving..." : "Save Current State"}
+                        </Button>
+                    </CardContent>
+                </Card>
+
+                <Card className="border-none shadow-premium-sm bg-gradient-to-br from-emerald-500/5 to-teal-500/5 border border-emerald-500/10">
+                    <CardHeader>
+                        <CardTitle className="flex items-center gap-2 text-emerald-900">
+                            <Database className="h-5 w-5 text-emerald-600" />
+                            Transfer Data
+                        </CardTitle>
+                        <CardDescription className="text-slate-600 text-xs">
+                            Download a copy of the database to your computer, or upload a previously saved file.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-4">
+                        <div className="p-4 bg-white/60 backdrop-blur-sm rounded-2xl border border-emerald-100 flex flex-col gap-3">
+                            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Save to computer</p>
+                            <a 
+                                href={getExportBackupUrl()} 
+                                download
+                                className="inline-flex h-11 items-center justify-center rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all gap-2"
+                            >
+                                <Download className="h-4 w-4" />
+                                Download Backup File (.db)
+                            </a>
+                        </div>
+
+                        <div className="p-4 bg-white/60 backdrop-blur-sm rounded-2xl border border-emerald-100 flex flex-col gap-3">
+                            <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Load from computer</p>
+                            <label className="relative flex h-11 items-center justify-center rounded-xl border border-dashed border-emerald-300 hover:bg-emerald-50 text-emerald-700 font-bold text-sm cursor-pointer transition-all gap-2 bg-white">
+                                <Upload className="h-4 w-4" />
+                                {isUploading ? "Uploading..." : "Upload & Restore File"}
+                                <input 
+                                    type="file" 
+                                    accept=".db" 
+                                    onChange={handleFileUpload} 
+                                    className="hidden" 
+                                    disabled={isUploading}
+                                />
+                            </label>
+                        </div>
+                    </CardContent>
+                </Card>
+            </div>
+
+            {/* Right side: Local Saved Backups List */}
+            <Card className="border-none shadow-premium-sm lg:col-span-2">
+                <CardHeader>
+                    <div className="flex items-center justify-between">
+                        <div>
+                            <CardTitle className="flex items-center gap-2 text-slate-800">
+                                <History className="h-5 w-5 text-slate-500" />
+                                Restore Points History
+                            </CardTitle>
+                            <CardDescription>
+                                Go back in time to any version of the database saved on this server.
+                            </CardDescription>
+                        </div>
+                        <Button variant="outline" size="icon" onClick={fetchBackups} className="rounded-xl border-slate-200">
+                            <RotateCcw className="h-4 w-4" />
+                        </Button>
+                    </div>
+                </CardHeader>
+                <CardContent>
+                    <div className="rounded-xl border border-slate-100 overflow-hidden bg-slate-50/50">
+                        <Table>
+                            <TableHeader className="bg-slate-100/50">
+                                <TableRow>
+                                    <TableHead>Saved Date</TableHead>
+                                    <TableHead>Label / Description</TableHead>
+                                    <TableHead>File Size</TableHead>
+                                    <TableHead className="text-right">Actions</TableHead>
+                                </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                                {loading ? (
+                                    <TableRow>
+                                        <TableCell colSpan={4} className="text-center py-8 text-slate-400 font-medium">Loading history...</TableCell>
+                                    </TableRow>
+                                ) : backups.length === 0 ? (
+                                    <TableRow>
+                                        <TableCell colSpan={4} className="text-center py-8 text-slate-400 font-medium">
+                                            No restore points saved yet. Use the card on the left to save a version.
+                                        </TableCell>
+                                    </TableRow>
+                                ) : (
+                                    backups.map((backup) => (
+                                        <TableRow key={backup.filename} className="hover:bg-white/80 transition-colors">
+                                            <TableCell className="font-semibold text-slate-700">{backup.created_at}</TableCell>
+                                            <TableCell>
+                                                <div className="flex flex-col">
+                                                    <span className="font-bold text-slate-900">{backup.label}</span>
+                                                    <span className="text-[10px] text-slate-400 font-mono tracking-tighter">{backup.filename}</span>
+                                                </div>
+                                            </TableCell>
+                                            <TableCell className="text-slate-500 font-medium">{formatBytes(backup.size_bytes)}</TableCell>
+                                            <TableCell className="text-right">
+                                                <div className="flex justify-end gap-2">
+                                                    <Button 
+                                                        variant="ghost" 
+                                                        size="sm" 
+                                                        onClick={() => handleRestoreLocal(backup)}
+                                                        className="text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 font-bold rounded-lg px-3"
+                                                    >
+                                                        Go Back to This Version
+                                                    </Button>
+                                                    <Button 
+                                                        variant="ghost" 
+                                                        size="icon" 
+                                                        onClick={() => handleDeleteLocal(backup.filename)}
+                                                        className="h-8 w-8 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
+                                                    >
+                                                        <Trash2 className="h-4 w-4" />
+                                                    </Button>
+                                                </div>
+                                            </TableCell>
+                                        </TableRow>
+                                    ))
+                                )}
+                            </TableBody>
+                        </Table>
+                    </div>
+                </CardContent>
+            </Card>
+
+            {/* Confirm Restore Dialog */}
+            <Dialog open={isConfirmOpen} onOpenChange={setIsConfirmOpen}>
+                <DialogContent className="rounded-2xl border-none shadow-2xl p-6">
+                    <DialogHeader>
+                        <div className="w-12 h-12 bg-rose-50 rounded-xl flex items-center justify-center mb-4 border border-rose-100">
+                            <ShieldAlert className="h-6 w-6 text-rose-600" />
+                        </div>
+                        <DialogTitle className="text-xl font-black text-slate-900">Are you absolutely sure?</DialogTitle>
+                        <DialogDescription className="text-slate-600 font-medium leading-relaxed pt-1">
+                            Restoring will **completely erase** all current information (students, teachers, quarter metadata) and replace it with the data from the backup saved on **{selectedBackup?.created_at}**.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter className="mt-6 flex gap-2">
+                        <Button variant="outline" onClick={() => setIsConfirmOpen(false)} className="rounded-xl font-bold">Cancel</Button>
+                        <Button onClick={confirmRestore} className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold shadow-md transition-all">
+                            Yes, Restore This Data
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+        </div>
     );
 }

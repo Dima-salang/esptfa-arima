@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "skills": {
+    "pstack-setup-pstack": {
+      "version": "1.0.5",
+      "installedAt": "2026-12-16T13:56:08.340Z",
+      "platform": "junie"
+    }
+  }
+}

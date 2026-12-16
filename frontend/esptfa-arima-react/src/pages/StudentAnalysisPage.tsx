@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { getStudentAnalysisDetail } from "@/lib/api-teacher";
+import {
+    getOptionalActivities,
+    getOptionalActivityAttempts,
+    getStudentAnalysisDetail,
+} from "@/lib/api-teacher";
+import type { OptionalActivity, OptionalActivityAttempt } from "@/lib/api-teacher";
 import { useUserStore } from "@/store/useUserStore";
 import { toast } from "sonner";
 import {
@@ -46,6 +51,7 @@ import {
     Brain,
     Rocket,
     BookOpen,
+    BookOpenCheck,
     Trophy,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -68,6 +74,80 @@ const containerVariants = {
         }
     }
 };
+
+function StudentRemedialActivitySummary({ documentId, lrn }: { documentId: number; lrn: string }) {
+    const accountType = useUserStore((state) => state.user?.acc_type);
+    const [activities, setActivities] = useState<OptionalActivity[]>([]);
+    const [attempts, setAttempts] = useState<OptionalActivityAttempt[]>([]);
+    const [loadError, setLoadError] = useState(false);
+
+    useEffect(() => {
+        if (accountType !== "STUDENT") return;
+        const loadActivities = async () => {
+            try {
+                const [activityList, attemptList] = await Promise.all([
+                    getOptionalActivities({ analysis_document_id: documentId, activity_type: "remedial" }),
+                    getOptionalActivityAttempts({ analysis_document_id: documentId }),
+                ]);
+                setActivities(activityList);
+                setAttempts(attemptList.filter((attempt) => attempt.student === lrn));
+            } catch (error) {
+                console.error("Could not load student remedial activity summary:", error);
+                setLoadError(true);
+            }
+        };
+        void loadActivities();
+    }, [accountType, documentId, lrn]);
+
+    if (accountType !== "STUDENT" || (!loadError && activities.length === 0)) return null;
+
+    return (
+        <Card className="overflow-hidden rounded-3xl border-indigo-100 shadow-premium-sm">
+            <CardHeader className="flex flex-col gap-3 bg-indigo-50/40 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                    <CardTitle className="flex items-center gap-2 text-lg">
+                        <BookOpenCheck className="h-5 w-5 text-indigo-600" />
+                        Practice for this assessment
+                    </CardTitle>
+                    <CardDescription className="mt-1">
+                        {loadError
+                            ? "Your remedial activity status could not be loaded."
+                            : "Extra practice selected by your teacher for topics that need more support."}
+                    </CardDescription>
+                </div>
+                {!loadError && (
+                    <Link to="/dashboard/activities">
+                        <Button variant="outline" className="rounded-xl border-indigo-200 font-bold text-indigo-700 hover:bg-indigo-50">
+                            Open activities
+                        </Button>
+                    </Link>
+                )}
+            </CardHeader>
+            {!loadError && (
+                <CardContent className="divide-y divide-border/60 py-0">
+                    {activities.map((activity) => {
+                        const activityAttempts = attempts
+                            .filter((attempt) => attempt.optional_activity === activity.optional_activity_id)
+                            .sort((a, b) => new Date(b.attempt_date).getTime() - new Date(a.attempt_date).getTime());
+                        const latestAttempt = activityAttempts[0];
+                        const completed = latestAttempt?.score !== null && latestAttempt?.score !== undefined;
+                        return (
+                            <div key={activity.optional_activity_id} className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+                                <div>
+                                    <p className="font-bold text-slate-900">{activity.activity_title}</p>
+                                    <p className="mt-1 text-sm text-muted-foreground">{activity.activity_description}</p>
+                                </div>
+                                <Badge variant={completed ? "default" : "secondary"} className="w-fit">
+                                    {completed ? `Completed · score ${latestAttempt.score}` : activityAttempts.length ? "In progress" : "Not started"}
+                                </Badge>
+                            </div>
+                        );
+                    })}
+                </CardContent>
+            )}
+        </Card>
+    );
+}
 
 const itemVariants = {
     hidden: { opacity: 0, y: 10 },
@@ -236,12 +316,16 @@ export default function StudentAnalysisPage() {
 
     useEffect(() => {
         const fetchDetails = async () => {
-            if (!docId || !lrn) return;
+            if (!docId || !lrn) {
+                setLoading(false);
+                return;
+            }
 
             // Security check: Students can only view their own LRN
             const user = useUserStore.getState().user;
             if (user?.acc_type === "STUDENT" && (user.student_lrn || user.lrn) !== lrn) {
                 toast.error("Access denied. You can only view your own performance data.");
+                setLoading(false);
                 return;
             }
 
@@ -314,6 +398,7 @@ export default function StudentAnalysisPage() {
                         </div>
                     </div>
                 </div>
+                <StudentRemedialActivitySummary documentId={Number(docId)} lrn={data.student.lrn} />
 
                 <div className="flex flex-col items-center justify-center p-12 md:p-24 bg-white rounded-[2.5rem] shadow-premium-sm border border-slate-100 mt-8 text-center relative overflow-hidden">
                     <div className="absolute inset-0 bg-gradient-to-br from-indigo-50/50 to-rose-50/50 pointer-events-none" />
@@ -378,6 +463,7 @@ export default function StudentAnalysisPage() {
                     </div>
                 </div>
             </div>
+            <StudentRemedialActivitySummary documentId={Number(docId)} lrn={data.student.lrn} />
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Key Stats Sidebar */}
                 <div className="space-y-6">

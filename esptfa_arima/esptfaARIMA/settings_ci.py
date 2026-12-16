@@ -188,6 +188,9 @@ AUTH_PASSWORD_VALIDATORS = [
 
 
 ROTATING_FILE_HANDLER = "logging.handlers.RotatingFileHandler"
+LOG_DIRECTORY = BASE_DIR / "logs"
+for log_subdirectory in ("django", "arima"):
+    (LOG_DIRECTORY / log_subdirectory).mkdir(parents=True, exist_ok=True)
 
 LOGGING = {
     "version": 1,
@@ -211,7 +214,7 @@ LOGGING = {
         "file": {
             "level": "DEBUG",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/django/django_logs.log"),
+            "filename": LOG_DIRECTORY / "django" / "django_logs.log",
             "maxBytes": 1024 * 1024 * 5,  # 5 MB
             "backupCount": 3,
             "delay": True,
@@ -220,7 +223,7 @@ LOGGING = {
         "file_INFO": {
             "level": "INFO",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/django/django_info_logs.log"),
+            "filename": LOG_DIRECTORY / "django" / "django_info_logs.log",
             "maxBytes": 1024 * 1024 * 5,  # 5 MB
             "backupCount": 2,
             "delay": True,
@@ -229,7 +232,7 @@ LOGGING = {
         "file_arima_model": {
             "level": "DEBUG",
             "class": ROTATING_FILE_HANDLER,
-            "filename": os.path.join(BASE_DIR, "logs/arima/arima_model_logs.log"),
+            "filename": LOG_DIRECTORY / "arima" / "arima_model_logs.log",
             "formatter": "verbose",
             "delay": True,
             "maxBytes": 1024 * 1024 * 5,  # 5 MB

@@ -172,13 +172,13 @@ export default function AllAnalysisPage() {
         if (status) {
             return (
                 <Badge className="bg-emerald-50 text-emerald-600 border-emerald-100 px-3 py-1 rounded-full font-bold shadow-none ring-1 ring-emerald-500/10 whitespace-nowrap">
-                    Processed
+                    Analyzed
                 </Badge>
             );
         }
         return (
             <Badge variant="outline" className="bg-amber-50 text-amber-600 border-amber-100 px-3 py-1 rounded-full font-bold shadow-none ring-1 ring-amber-500/10 animate-pulse whitespace-nowrap">
-                Processing
+                Analyzing
             </Badge>
         );
     };
@@ -261,8 +261,8 @@ export default function AllAnalysisPage() {
                                 </SelectTrigger>
                                 <SelectContent className="rounded-2xl">
                                     <SelectItem value="all">All Status</SelectItem>
-                                    <SelectItem value="processed">Processed</SelectItem>
-                                    <SelectItem value="processing">Processing</SelectItem>
+                                    <SelectItem value="processed">Analyzed</SelectItem>
+                                    <SelectItem value="processing">Analyzing</SelectItem>
                                 </SelectContent>
                             </Select>
 

@@ -545,3 +545,235 @@ class CookieTokenRefreshView(TokenRefreshView):
             logger.info("Successfully refreshed session cookies.")
 
         return response
+
+
+import os
+import sqlite3
+import datetime
+from django.http import FileResponse
+from rest_framework.parsers import MultiPartParser
+
+class BackupViewSet(viewsets.ViewSet):
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    
+    @action(detail=False, methods=["get"])
+    def export_db(self, request):
+        """
+        Export the current database state as a downloadable backup file.
+        """
+        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
+        if not os.path.exists(db_path):
+            return Response({"detail": "Database file not found"}, status=status.HTTP_404_NOT_FOUND)
+        
+        temp_backup_path = os.path.join(settings.BASE_DIR, "media", "temp_export.db")
+        os.makedirs(os.path.dirname(temp_backup_path), exist_ok=True)
+        
+        try:
+            src = sqlite3.connect(db_path)
+            dst = sqlite3.connect(temp_backup_path)
+            with dst:
+                src.backup(dst)
+            dst.close()
+            src.close()
+            
+            response = FileResponse(open(temp_backup_path, 'rb'), as_attachment=True, filename=f"esptfa_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
+            return response
+        except Exception as e:
+            return Response({"detail": f"Export failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=False, methods=["post"], parser_classes=[MultiPartParser])
+    def import_db(self, request):
+        """
+        Upload a previously saved backup file to restore the database.
+        """
+        file_obj = request.FILES.get('backup_file')
+        if not file_obj:
+            return Response({"detail": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST)
+        
+        temp_import_path = os.path.join(settings.BASE_DIR, "media", "temp_import.db")
+        os.makedirs(os.path.dirname(temp_import_path), exist_ok=True)
+        
+        with open(temp_import_path, 'wb+') as temp_file:
+            for chunk in file_obj.chunks():
+                temp_file.write(chunk)
+                
+        try:
+            conn = sqlite3.connect(temp_import_path)
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+            tables = [row[0] for row in cursor.fetchall()]
+            conn.close()
+            
+            if 'auth_user' not in tables:
+                return Response({"detail": "Invalid backup file. The database is missing necessary system tables."}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            if os.path.exists(temp_import_path):
+                os.remove(temp_import_path)
+            return Response({"detail": f"Invalid database file format: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+            
+        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
+        try:
+            from django.db import connections
+            import shutil
+            
+            # Close all active Django database connections
+            for conn in connections.all():
+                conn.close()
+                
+            # Physically copy/overwrite the database file
+            shutil.copyfile(temp_import_path, db_path)
+            
+            # Delete SQLite WAL and SHM files if they exist to prevent journal recovery issues
+            wal_path = db_path + "-wal"
+            shm_path = db_path + "-shm"
+            if os.path.exists(wal_path):
+                try:
+                    os.remove(wal_path)
+                except Exception:
+                    pass
+            if os.path.exists(shm_path):
+                try:
+                    os.remove(shm_path)
+                except Exception:
+                    pass
+            
+            if os.path.exists(temp_import_path):
+                os.remove(temp_import_path)
+                
+            return Response({"detail": "Database restored successfully!"})
+        except Exception as e:
+            if os.path.exists(temp_import_path):
+                os.remove(temp_import_path)
+            return Response({"detail": f"Restore failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=False, methods=["post"])
+    def create_local_backup(self, request):
+        """
+        Create a local backup file on the server.
+        """
+        backup_dir = os.path.join(settings.BASE_DIR, "backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        
+        timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+        label = request.data.get('label', '').strip()
+        safe_label = "".join(c for c in label if c.isalnum() or c in (' ', '_', '-')).rstrip()
+        safe_label = safe_label.replace(' ', '_')
+        
+        filename = f"backup_{timestamp}"
+        if safe_label:
+            filename += f"_{safe_label}"
+        filename += ".db"
+        
+        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
+        backup_path = os.path.join(backup_dir, filename)
+        
+        try:
+            src = sqlite3.connect(db_path)
+            dst = sqlite3.connect(backup_path)
+            with dst:
+                src.backup(dst)
+            dst.close()
+            src.close()
+            
+            return Response({"detail": f"Backup '{filename}' created successfully!"})
+        except Exception as e:
+            return Response({"detail": f"Failed to create local backup: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=False, methods=["get"])
+    def list_local_backups(self, request):
+        """
+        List all local backup files available on the server.
+        """
+        backup_dir = os.path.join(settings.BASE_DIR, "backups")
+        if not os.path.exists(backup_dir):
+            return Response([])
+            
+        backups = []
+        for file in os.listdir(backup_dir):
+            if file.endswith('.db') and file.startswith('backup_'):
+                path = os.path.join(backup_dir, file)
+                stat = os.stat(path)
+                
+                parts = file.replace('backup_', '').replace('.db', '').split('_')
+                date_part = parts[0]
+                time_part = parts[1]
+                label = " ".join(parts[2:]) if len(parts) > 2 else "Manual Save"
+                label = label.replace('_', ' ')
+                
+                formatted_date = f"{date_part} {time_part.replace('-', ':')}"
+                
+                backups.append({
+                    "filename": file,
+                    "created_at": formatted_date,
+                    "label": label,
+                    "size_bytes": stat.st_size
+                })
+                
+        backups.sort(key=lambda x: x['created_at'], reverse=True)
+        return Response(backups)
+
+    @action(detail=False, methods=["post"])
+    def restore_local_backup(self, request):
+        """
+        Restore the database from a local backup file.
+        """
+        filename = request.data.get('filename')
+        if not filename:
+            return Response({"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST)
+            
+        filename = os.path.basename(filename)
+        backup_path = os.path.join(settings.BASE_DIR, "backups", filename)
+        
+        if not os.path.exists(backup_path):
+            return Response({"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND)
+            
+        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
+        try:
+            from django.db import connections
+            import shutil
+            
+            # Close all active Django database connections
+            for conn in connections.all():
+                conn.close()
+                
+            # Physically copy/overwrite the database file from backup
+            shutil.copyfile(backup_path, db_path)
+            
+            # Delete SQLite WAL and SHM files if they exist to prevent journal recovery issues
+            wal_path = db_path + "-wal"
+            shm_path = db_path + "-shm"
+            if os.path.exists(wal_path):
+                try:
+                    os.remove(wal_path)
+                except Exception:
+                    pass
+            if os.path.exists(shm_path):
+                try:
+                    os.remove(shm_path)
+                except Exception:
+                    pass
+            
+            return Response({"detail": "Database restored successfully from local backup!"})
+        except Exception as e:
+            return Response({"detail": f"Restore failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=False, methods=["post"])
+    def delete_local_backup(self, request):
+        """
+        Delete a local backup file from the server.
+        """
+        filename = request.data.get('filename')
+        if not filename:
+            return Response({"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST)
+            
+        filename = os.path.basename(filename)
+        backup_path = os.path.join(settings.BASE_DIR, "backups", filename)
+        
+        if not os.path.exists(backup_path):
+            return Response({"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND)
+            
+        try:
+            os.remove(backup_path)
+            return Response({"detail": "Backup file deleted successfully!"})
+        except Exception as e:
+            return Response({"detail": f"Delete failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

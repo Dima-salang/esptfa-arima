@@ -297,3 +297,48 @@ export const deleteTopic = async (id: number) => {
   const response = await api.delete(`/test-topic/${id}/`);
   return response.data;
 };
+
+// --- Backup & Restore ---
+
+export interface LocalBackup {
+  filename: string;
+  created_at: string;
+  label: string;
+  size_bytes: number;
+}
+
+export const createLocalBackup = async (label: string) => {
+  const response = await api.post("/backup/create_local_backup/", { label });
+  return response.data;
+};
+
+export const listLocalBackups = async (): Promise<LocalBackup[]> => {
+  const response = await api.get("/backup/list_local_backups/");
+  return response.data;
+};
+
+export const restoreLocalBackup = async (filename: string) => {
+  const response = await api.post("/backup/restore_local_backup/", { filename });
+  return response.data;
+};
+
+export const deleteLocalBackup = async (filename: string) => {
+  const response = await api.post("/backup/delete_local_backup/", { filename });
+  return response.data;
+};
+
+export const importBackupFile = async (file: File) => {
+  const formData = new FormData();
+  formData.append("backup_file", file);
+  const response = await api.post("/backup/import_db/", formData, {
+    headers: {
+      "Content-Type": "multipart/form-data",
+    },
+  });
+  return response.data;
+};
+
+export const getExportBackupUrl = () => {
+  // Returns the absolute URL or handles it via api client
+  return `${api.defaults.baseURL}/backup/export_db/`;
+};

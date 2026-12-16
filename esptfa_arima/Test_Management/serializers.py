@@ -221,6 +221,13 @@ class OptionalActivityQuestionSerializer(serializers.ModelSerializer):
         model = OptionalActivityQuestion
         fields = "__all__"
 
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        if request and hasattr(request.user, "student"):
+            fields.pop("correct_answer", None)
+        return fields
+
 
 class OptionalActivityWithQuestionsSerializer(serializers.ModelSerializer):
     questions = OptionalActivityQuestionSerializer(

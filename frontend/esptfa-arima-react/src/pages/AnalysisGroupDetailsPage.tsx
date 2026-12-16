@@ -221,7 +221,7 @@ export default function AnalysisGroupDetailsPage() {
                                                         </>
                                                     )}
                                                     <span className={doc.status ? "text-emerald-500" : "text-amber-500"}>
-                                                        {doc.status ? "Processed" : "Processing"}
+                                                        {doc.status ? "Analyzed" : "Analyzing"}
                                                     </span>
                                                 </div>
                                             </div>
