@@ -9,7 +9,7 @@ class GenerateParams(pydantic.BaseModel):
     temperature: Annotated[float, pydantic.Field(..., description="The temperature for text generation.")] = 0.3
 
     # what the ai should output
-    output_shape: pydantic.BaseModel = pydantic.Field(..., description="The expected output shape of the AI model.")
+    output_shape: type[pydantic.BaseModel] = pydantic.Field(..., description="The expected output shape of the AI model.")
 
 
 # provider interface

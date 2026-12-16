@@ -1,5 +1,8 @@
 from ai_provider_interface import AIProviderInterface, GenerateParams
 from google import genai
+from google.genai import types
+from errors import OutputShapeValidationError
+import pydantic
 
 
 
@@ -10,12 +13,22 @@ class GoogleAIProvider(AIProviderInterface):
         self.model_name = model_name
 
     def generate_text(self, params: GenerateParams) -> str:
-        response = self.client.generate_text(model=self.model_name, 
-                                             prompt=params.prompt,
-                                             max_output_tokens=params.max_tokens, 
-                                             temperature=params.temperature)
+        """
+        Generates text using the Google AI model based on the provided parameters.
+        """
+        response = self.client.generate_content(
+            model=self.model_name, 
+            contents=params.prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=list[params.output_shape],
+            ),
+        )
 
         # validate the response
-        response = params.output_shape.model_validate(response.text)
+        try:
+            response = params.output_shape.model_validate_json(response.text)
+        except pydantic.ValidationError as e:
+            raise OutputShapeValidationError(f"Response validation failed. Please try again.")
         
-        return response.text
+        return response.model_dump_json()
