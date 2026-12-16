@@ -54,6 +54,7 @@ EVENTSTREAM_REDIS = {
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
+AI_MODEL_ENCRYPTION_KEY = os.getenv("AI_MODEL_ENCRYPTION_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -108,6 +109,7 @@ INSTALLED_APPS = [
     "arima_model",
     "Test_Management",
     "Authentication",
+    "AI_Module",
 ]
 
 MIDDLEWARE = [
