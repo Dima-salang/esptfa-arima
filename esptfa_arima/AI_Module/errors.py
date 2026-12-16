@@ -1,9 +1,11 @@
 
-# Custom exceptions for the AI module
+class AIConfigurationError(Exception):
+    """Raised when no usable AI provider configuration is available."""
 
 
+class AIProviderError(Exception):
+    """Raised when an AI provider cannot complete a generation request."""
 
-# wrong output shape generation error
-class OutputShapeValidationError(Exception):
+
+class OutputShapeValidationError(AIProviderError):
     """Raised when the AI model's output does not match the expected shape."""
-    pass
