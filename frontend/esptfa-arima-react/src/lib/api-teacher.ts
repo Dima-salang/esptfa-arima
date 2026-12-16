@@ -97,6 +97,43 @@ export interface Topic {
   test_number?: number;
 }
 
+export interface OptionalActivity {
+  optional_activity_id: number;
+  analysis_document: number;
+  topic: number;
+  activity_title: string;
+  activity_description: string;
+  activity_type: "remedial" | "optional";
+  attempt_limit: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OptionalActivityQuestion {
+  question_id: number;
+  optional_activity: number;
+  question_type: "multiple_choice" | "true_false" | "short_answer";
+  question_text: string;
+  question_choices: string[] | null;
+  correct_answer?: string;
+  max_score: number;
+}
+
+export interface OptionalActivityAttempt {
+  attempt_id: number;
+  optional_activity: number;
+  student: string;
+  student_name: string;
+  score: number | null;
+  attempt_date: string;
+}
+
+export interface OptionalActivityAnswerInput {
+  question_id: number;
+  answer_text?: string;
+  answer_choice?: string;
+}
+
 export const getAnalysisDocuments = async (filters?: Record<string, any>) => {
   const response = await api.get("/analysis-document/", { params: filters });
   return response.data.results || response.data;
@@ -128,6 +165,78 @@ export const updateAnalysisGroup = async (
 export const deleteAnalysisGroup = async (id: number | string) => {
   const response = await api.delete(`/analysis-group/${id}/`);
   return response.data;
+};
+
+export const getOptionalActivities = async (
+  filters?: Record<string, string | number>,
+): Promise<OptionalActivity[]> => {
+  const response = await api.get("/optional-activity/", { params: filters });
+  return response.data.results || response.data;
+};
+
+export const generateOptionalActivities = async (data: {
+  analysis_document_id: number;
+  topic_mapping_ids: number[];
+  activity_type: "remedial" | "optional";
+  question_count_per_topic: number;
+  attempt_limit: number;
+  teacher_instructions?: string;
+}) => {
+  const response = await api.post("/optional-activity/ai_generate/", data);
+  return response.data.activities as Array<
+    OptionalActivity & { questions: OptionalActivityQuestion[] }
+  >;
+};
+
+export const deleteOptionalActivity = async (id: number) => {
+  await api.delete(`/optional-activity/${id}/`);
+};
+
+export const getOptionalActivityQuestions = async (
+  activityId: number,
+): Promise<OptionalActivityQuestion[]> => {
+  const response = await api.get("/optional-activity-question/", {
+    params: { optional_activity_id: activityId },
+  });
+  return response.data.results || response.data;
+};
+
+export const updateOptionalActivityQuestion = async (
+  questionId: number,
+  data: Partial<OptionalActivityQuestion>,
+) => {
+  const response = await api.patch(
+    `/optional-activity-question/${questionId}/`,
+    data,
+  );
+  return response.data as OptionalActivityQuestion;
+};
+
+export const getOptionalActivityAttempts = async (
+  filters?: { optional_activity_id?: number; analysis_document_id?: number },
+): Promise<OptionalActivityAttempt[]> => {
+  const response = await api.get("/optional-activity-attempt/", {
+    params: filters,
+  });
+  return response.data.results || response.data;
+};
+
+export const startOptionalActivityAttempt = async (activityId: number) => {
+  const response = await api.post("/optional-activity-attempt/", {
+    optional_activity: activityId,
+  });
+  return response.data as OptionalActivityAttempt;
+};
+
+export const submitOptionalActivityAttempt = async (
+  attemptId: number,
+  answers: OptionalActivityAnswerInput[],
+) => {
+  const response = await api.post(
+    `/optional-activity-attempt/${attemptId}/submit/`,
+    { answers },
+  );
+  return response.data as OptionalActivityAttempt;
 };
 
 export const getTestDrafts = async (filters?: Record<string, any>) => {

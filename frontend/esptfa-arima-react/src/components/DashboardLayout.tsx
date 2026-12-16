@@ -12,6 +12,8 @@ import {
     ChevronRight,
     UserPlus,
     FolderKanban,
+    BookOpenCheck,
+    BrainCircuit,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -126,6 +128,10 @@ export default function DashboardLayout({
             { icon: ClipboardList, label: "Test Drafts", href: "/dashboard/drafts" },
             { icon: FolderKanban, label: "Analysis Groups", href: "/dashboard/groups" }
         );
+    } else {
+        menuItems.push(
+            { icon: BookOpenCheck, label: "Remedial Activities", href: "/dashboard/activities" }
+        );
     }
     
     if (isSuperuser) {
@@ -135,7 +141,8 @@ export default function DashboardLayout({
             { icon: Users, label: "Teacher List", href: "/dashboard/teachers" },
             { icon: Users, label: "Teacher Assignments", href: "/dashboard/assignments" },
             { icon: UserPlus, label: "Student Import", href: "/dashboard/import-students" },
-            { icon: Settings, label: "Data Management", href: "/dashboard/data-management" }
+            { icon: Settings, label: "Data Management", href: "/dashboard/data-management" },
+            { icon: BrainCircuit, label: "AI Models", href: "/dashboard/ai-models" }
         );
     }
 

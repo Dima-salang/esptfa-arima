@@ -83,6 +83,7 @@ import {
     Layers,
     Trophy,
     LifeBuoy,
+    BookOpenCheck,
 } from "lucide-react";
 import ActualPostTestUploadModal from "@/components/ActualPostTestUploadModal";
 import {
@@ -510,6 +511,12 @@ export default function AnalysisDetailPage() {
                         </div>
                     </div>
                     <div className="flex items-center gap-3">
+                        <Link to={`/dashboard/analysis/${docId}/activities`}>
+                            <Button variant="outline" className="rounded-xl font-bold">
+                                <BookOpenCheck className="mr-2 h-4 w-4" />
+                                Remedial activities
+                            </Button>
+                        </Link>
                         <ActualPostTestUploadModal
                             analysisDocumentId={Number(docId)}
                             students={data.student_performance}

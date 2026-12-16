@@ -46,6 +46,7 @@ import {
     DialogTitle,
 } from "@/components/ui/dialog";
 import AdvisoryClassManager from "@/components/AdvisoryClassManager";
+import RemedialActivityOverview from "@/components/RemedialActivityOverview";
 
 export default function TeacherDashboard() {
     const [documents, setDocuments] = useState<AnalysisDocument[]>([]);
@@ -196,7 +197,7 @@ export default function TeacherDashboard() {
                             </div>
                         </div>
 
-
+                        <RemedialActivityOverview />
 
                 <div className="grid gap-8 lg:grid-cols-7">
                     {/* Recent Documents Table */}
