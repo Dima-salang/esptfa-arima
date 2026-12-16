@@ -1,7 +1,7 @@
 from django.test import TestCase
 from django.urls import reverse
 from django.contrib.auth.models import User
-from Authentication.models import Teacher
+from Authentication.models import Student, Teacher
 from Test_Management.models import AnalysisDocument, Section, Subject, Quarter
 from Test_Management.forms import AnalysisDocumentForm
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -14,6 +14,7 @@ from Test_Management.models import (
     TestTopic,
     TestTopicMapping,
     OptionalActivity,
+    OptionalActivityAttempt,
     OptionalActivityQuestion,
 )
 from Test_Management.prompt_template import (
@@ -165,5 +166,98 @@ class OptionalActivityGenerationViewTests(APITestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("topic_mapping_ids", response.json())
+
+
+class StudentRemedialActivityViewTests(APITestCase):
+    def setUp(self):
+        self.teacher_user = User.objects.create_user(username="teacher")
+        Teacher.objects.create(user_id=self.teacher_user)
+        self.student_user = User.objects.create_user(username="student")
+        self.section = Section.objects.create(section_name="Class 1")
+        self.student = Student.objects.create(
+            lrn="123456789012",
+            first_name="Ari",
+            last_name="Learner",
+            user_id=self.student_user,
+            section=self.section,
+        )
+        self.document = AnalysisDocument.objects.create(
+            analysis_doc_title="Assessment",
+            teacher=self.teacher_user,
+            section=self.section,
+        )
+        self.topic = TestTopic.objects.create(topic_name="Fractions")
+        self.mapping = TestTopicMapping.objects.create(
+            analysis_document=self.document,
+            topic=self.topic,
+        )
+        self.activity = OptionalActivity.objects.create(
+            analysis_document=self.document,
+            topic=self.mapping,
+            activity_title="Fraction practice",
+            activity_description="Practice equivalent fractions.",
+            activity_type="remedial",
+            attempt_limit=1,
+        )
+        self.question = OptionalActivityQuestion.objects.create(
+            optional_activity=self.activity,
+            question_type="multiple_choice",
+            question_text="Which fraction is equivalent to 1/2?",
+            question_choices=["1/3", "2/4"],
+            correct_answer="2/4",
+            max_score=2,
+        )
+        self.api_client = APIClient()
+        self.api_client.force_authenticate(user=self.student_user)
+
+    def test_student_can_read_activities_without_exposing_answer_keys(self):
+        activity_response = self.api_client.get(reverse("optional-activity-list"))
+        question_response = self.api_client.get(
+            reverse("optional-activity-question-list"),
+            {"optional_activity_id": self.activity.pk},
+        )
+
+        self.assertEqual(activity_response.status_code, 200)
+        self.assertEqual(len(activity_response.data["results"]), 1)
+        self.assertEqual(question_response.status_code, 200)
+        self.assertNotIn("correct_answer", question_response.data["results"][0])
+
+    def test_student_submission_is_graded_by_the_server_and_attempt_limit_is_enforced(self):
+        attempt_response = self.api_client.post(
+            reverse("optional-activity-attempt-list"),
+            {"optional_activity": self.activity.pk},
+            format="json",
+        )
+        attempt_id = attempt_response.data["attempt_id"]
+        submit_response = self.api_client.post(
+            reverse("optional-activity-attempt-submit", args=[attempt_id]),
+            {
+                "answers": [
+                    {
+                        "question_id": self.question.pk,
+                        "answer_choice": "2/4",
+                        "is_correct": False,
+                        "score_awarded": 0,
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(attempt_response.status_code, 201)
+        self.assertEqual(submit_response.status_code, 200)
+        self.assertEqual(submit_response.data["score"], 2)
+        self.assertTrue(
+            OptionalActivityAttempt.objects.get(
+                pk=attempt_id
+            ).attempt_answers.first().is_correct
+        )
+
+        retry_response = self.api_client.post(
+            reverse("optional-activity-attempt-list"),
+            {"optional_activity": self.activity.pk},
+            format="json",
+        )
+        self.assertEqual(retry_response.status_code, 400)
 
 

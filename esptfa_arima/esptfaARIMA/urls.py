@@ -26,6 +26,7 @@ urlpatterns = [
     # rest-based
     path("api/", include("Authentication.urls")),
     path("api/", include("Test_Management.urls")),
+    path("api/", include("AI_Module.urls")),
 ]
 
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

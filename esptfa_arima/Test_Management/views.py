@@ -172,6 +172,7 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
             for tm in topics_mapping:
                 topics_data.append(
                     {
+                        "mapping_id": tm.mapping_id,
                         "test_number": tm.topic.test_number,
                         "topic_name": tm.topic.topic_name,
                         "max_score": tm.topic.max_score,
@@ -795,10 +796,22 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
     serializer_class = OptionalActivitySerializer
     permission_classes = [permissions.IsAuthenticated, IsTeacher]
 
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"] and hasattr(
+            self.request.user, "student"
+        ):
+            return [permissions.IsAuthenticated()]
+        return super().get_permissions()
+
     def get_queryset(self):
         queryset = OptionalActivity.objects.all()
 
-        if not self.request.user.is_superuser:
+        if hasattr(self.request.user, "student"):
+            queryset = queryset.filter(
+                activity_type="remedial",
+                analysis_document__section=self.request.user.student.section,
+            )
+        elif not self.request.user.is_superuser:
             queryset = queryset.filter(
                 analysis_document__teacher=self.request.user
             )
@@ -808,6 +821,9 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(
                 analysis_document_id=analysis_document_id
             )
+        activity_type = self.request.query_params.get("activity_type")
+        if activity_type in {"remedial", "optional"}:
+            queryset = queryset.filter(activity_type=activity_type)
 
         return queryset
 
@@ -1004,6 +1020,11 @@ class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
     serializer_class = OptionalActivityAttemptSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_permissions(self):
+        if self.action in ["list", "retrieve", "create", "submit"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
     def get_queryset(self):
         user = self.request.user
         queryset = OptionalActivityAttempt.objects.all()
@@ -1013,6 +1034,11 @@ class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
         )
         if optional_activity_id:
             queryset = queryset.filter(optional_activity_id=optional_activity_id)
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if analysis_document_id:
+            queryset = queryset.filter(
+                optional_activity__analysis_document_id=analysis_document_id
+            )
 
         if hasattr(user, "student"):
             return queryset.filter(student=user.student)
@@ -1022,12 +1048,159 @@ class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
             )
         return queryset
 
-    def perform_create(self, serializer):
-        if hasattr(self.request.user, "student"):
-            serializer.save(student=self.request.user.student)
-        else:
-            serializer.save()
+    def create(self, request, *args, **kwargs):
+        if not hasattr(request.user, "student"):
+            return Response(
+                {"detail": "Only students can start an activity attempt."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
+        with transaction.atomic():
+            activity = get_object_or_404(
+                OptionalActivity.objects.select_for_update().filter(
+                    activity_type="remedial",
+                    analysis_document__section=request.user.student.section,
+                ),
+                pk=request.data.get("optional_activity"),
+            )
+            unfinished_attempt = OptionalActivityAttempt.objects.filter(
+                optional_activity=activity,
+                student=request.user.student,
+                score__isnull=True,
+            ).first()
+            if unfinished_attempt:
+                return Response(
+                    self.get_serializer(unfinished_attempt).data,
+                    status=status.HTTP_200_OK,
+                )
+
+            attempt_count = OptionalActivityAttempt.objects.filter(
+                optional_activity=activity,
+                student=request.user.student,
+            ).count()
+            if attempt_count >= activity.attempt_limit:
+                return Response(
+                    {"detail": "You have reached the attempt limit for this activity."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            attempt = OptionalActivityAttempt.objects.create(
+                optional_activity=activity,
+                student=request.user.student,
+            )
+        return Response(
+            self.get_serializer(attempt).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        if not hasattr(request.user, "student"):
+            return Response(
+                {"detail": "Only students can submit an activity attempt."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        attempt = self.get_object()
+        if attempt.score is not None:
+            return Response(
+                {"detail": "This attempt has already been submitted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        answers = request.data.get("answers")
+        if not isinstance(answers, list):
+            return Response(
+                {"answers": "A list of answers is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        questions = list(
+            OptionalActivityQuestion.objects.filter(
+                optional_activity=attempt.optional_activity
+            )
+        )
+        if not questions:
+            return Response(
+                {"detail": "This activity does not have any questions yet."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        question_by_id = {question.question_id: question for question in questions}
+        answer_by_id = {}
+        for answer in answers:
+            if not isinstance(answer, dict):
+                return Response(
+                    {"answers": "Each answer must be an object."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            question_id = answer.get("question_id")
+            if type(question_id) is not int:
+                return Response(
+                    {"answers": "Each answer must include a valid question ID."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if question_id not in question_by_id or question_id in answer_by_id:
+                return Response(
+                    {"answers": "Answers must include each activity question once."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            answer_by_id[question_id] = answer
+
+        if set(answer_by_id) != set(question_by_id):
+            return Response(
+                {"answers": "Please answer every question before submitting."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        saved_answers = []
+        total_score = 0
+        for question in questions:
+            answer = answer_by_id[question.question_id]
+            if question.question_type == "short_answer":
+                submitted_answer = answer.get("answer_text", "")
+                if not isinstance(submitted_answer, str) or not submitted_answer.strip():
+                    return Response(
+                        {"answers": "Enter a response for each written question."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                submitted_answer = answer.get("answer_choice", "")
+                if not isinstance(submitted_answer, str):
+                    return Response(
+                        {"answers": "Choose an option for each question."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                valid_choices = question.question_choices or (
+                    ["True", "False"] if question.question_type == "true_false" else []
+                )
+                if submitted_answer not in valid_choices:
+                    return Response(
+                        {"answers": "Choose one of the listed options."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            is_correct = str(submitted_answer).strip().casefold() == str(
+                question.correct_answer
+            ).strip().casefold()
+            score_awarded = question.max_score if is_correct else 0
+            total_score += score_awarded
+            saved_answers.append(
+                OptionalActivityAnswer(
+                    optional_activity_question=question,
+                    optional_activity_attempt=attempt,
+                    student=request.user.student,
+                    answer_text=answer.get("answer_text"),
+                    answer_choice=answer.get("answer_choice"),
+                    score_awarded=score_awarded,
+                    is_correct=is_correct,
+                )
+            )
+
+        with transaction.atomic():
+            OptionalActivityAnswer.objects.bulk_create(saved_answers)
+            attempt.score = total_score
+            attempt.save(update_fields=["score", "updated_at"])
+
+        return Response(self.get_serializer(attempt).data)
 
 class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
     queryset = OptionalActivityQuestion.objects.all()
@@ -1050,7 +1223,8 @@ class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
             return queryset
         if hasattr(self.request.user, "student"):
             return queryset.filter(
-                optional_activity__analysis_document__section=self.request.user.student.section
+                optional_activity__analysis_document__section=self.request.user.student.section,
+                optional_activity__activity_type="remedial",
             )
         return queryset.filter(
             optional_activity__analysis_document__teacher=self.request.user
@@ -1061,6 +1235,11 @@ class OptionalActivityAnswerViewSet(viewsets.ModelViewSet):
     queryset = OptionalActivityAnswer.objects.all()
     serializer_class = OptionalActivityAnswerSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
 
     def get_queryset(self):
         user = self.request.user
