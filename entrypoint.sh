@@ -6,6 +6,10 @@ set -e
 echo ">>> Running database migrations..."
 python manage.py migrate --noinput
 
+if [ "$#" -gt 0 ]; then
+    exec "$@"
+fi
+
 echo ">>> Starting Daphne ASGI server..."
 # exec replaces the shell process with daphne so signals (SIGTERM, etc.)
 # are forwarded directly to the server instead of being swallowed by sh.

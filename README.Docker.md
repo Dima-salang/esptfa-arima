@@ -5,6 +5,15 @@ When you're ready, start your application by running:
 
 Your application will be available at http://localhost:8000.
 
+The `worker` and `redis` services are started alongside the web service. Optional
+activity generation now returns a queued job immediately. Poll the returned
+`status_url` until the job reports `completed` or `failed`; completed responses
+include the generated activities.
+
+Send the existing generation request to `POST /api/optional-activity/ai_generate/`.
+It responds with HTTP `202` and a `job_id`, `status`, and `status_url`; poll that
+URL with the same authenticated user to retrieve the job state and final result.
+
 ### Deploying your application to the cloud
 
 First, build your image, e.g.: `docker build -t myapp .`.

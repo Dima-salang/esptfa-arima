@@ -10,6 +10,18 @@
 #   2. docker compose up --build
 
 services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis-data:/data
+
   # ──────────────────────────────────────────────────────────────
   # Web – Daphne ASGI server
   # ──────────────────────────────────────────────────────────────
@@ -25,7 +37,23 @@ services:
     environment:
       # Explicitly set here in case .env omits it.
       DJANGO_SETTINGS_MODULE: esptfaARIMA.settings_ci
+      CELERY_BROKER_URL: redis://redis:6379/0
     restart: on-failure
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/').close()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     volumes:
       # SQLite database file lives in its own subdirectory (settings_ci.py:
       # NAME = BASE_DIR / "db" / "esptfa_arima"). Mounting only db/ means the
@@ -36,10 +64,37 @@ services:
       # Rotating log files written by RotatingFileHandler in settings_ci.py.
       - esptfa_arima_logs:/app/esptfa_arima/logs
 
+  worker:
+    image: esptfa_arima_app
+    env_file:
+      - esptfa_arima/.env
+    environment:
+      DJANGO_SETTINGS_MODULE: esptfaARIMA.settings_ci
+      CELERY_BROKER_URL: redis://redis:6379/0
+    command:
+      [
+        "celery",
+        "-A",
+        "esptfaARIMA",
+        "worker",
+        "--loglevel=info",
+        "--concurrency=2",
+      ]
+    restart: on-failure
+    depends_on:
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    volumes:
+      - sqlite-data:/app/esptfa_arima/db
+      - esptfa_arima_logs:/app/esptfa_arima/logs
+
 # ──────────────────────────────────────────────────────────────────
 # Named volumes
 # ──────────────────────────────────────────────────────────────────
 volumes:
+  redis-data:
   # Persists the SQLite database file between deploys.
   sqlite-data:
   # Persists user-uploaded files (MEDIA_ROOT).
