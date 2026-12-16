@@ -185,31 +185,18 @@ export default function AnalysisDetailPage() {
     const [statusFilter, setStatusFilter] = useState("all");
     const [matrixSearch, setMatrixSearch] = useState("");
     const [matrixStatusFilter, setMatrixStatusFilter] = useState("all");
-    const [interventionFilter, setInterventionFilter] = useState("all");
-    const [matrixInterventionFilter, _setMatrixInterventionFilter] = useState("all");
     const [actualStatusFilter, setActualStatusFilter] = useState("all");
-    const [matrixActualStatusFilter, setMatrixActualStatusFilter] = useState("all");
-    const [actualInterventionFilter, setActualInterventionFilter] = useState("all");
-    const [matrixActualInterventionFilter, setMatrixActualInterventionFilter] = useState("all");
     const [processing, setProcessing] = useState(false);
     const [sortField, setSortField] = useState<keyof StudentPerformance>("name");
     const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
     const [topicSortDirection, setTopicSortDirection] = useState<"asc" | "desc" | "none">("none");
-
-    const interventionLabels = Array.from(new Set(
-        (data?.student_performance || []).flatMap(s => Object.keys(s.prediction_intervention))
-    )).sort((a, b) => a.localeCompare(b));
-
-    const actualInterventionLabels = Array.from(new Set(
-        (data?.student_performance || []).flatMap(s => Object.keys(s.actual_intervention || {}))
-    )).sort((a, b) => a.localeCompare(b));
 
     useEffect(() => {
         const fetchDetails = async () => {
             if (!docId) return;
             try {
                 const result = await getAnalysisFullDetails(docId);
-                if (result.message === "Document is still being processed") {
+                if (result.message === "Document is still being analyzed.") {
                     setProcessing(true);
                 } else {
                     setData(result);
@@ -257,20 +244,15 @@ export default function AnalysisDetailPage() {
             const matchesSearch = s.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
                 s.lrn.includes(searchTerm);
             const matchesStatus = statusFilter === "all" || normalizeStatus(s.predicted_status) === statusFilter;
-            const matchesActualStatus = actualStatusFilter === "all" || (s.actual_status && normalizeStatus(s.actual_status) === actualStatusFilter);
-            const matchesIntervention = interventionFilter === "all" || Object.keys(s.prediction_intervention).includes(interventionFilter);
-            const matchesActualIntervention = actualInterventionFilter === "all" || (s.actual_intervention && Object.keys(s.actual_intervention).includes(actualInterventionFilter));
-            return matchesSearch && matchesStatus && matchesActualStatus && matchesIntervention && matchesActualIntervention;
+            const matchesActualStatus = actualStatusFilter === "all" || (s.actual_score !== null && getLearnerStatus((s.actual_score / (s.actual_max || 1)) * 100) === actualStatusFilter);
+            return matchesSearch && matchesStatus && matchesActualStatus;
         })
     );
     const matrixFilteredStudents = sortStudents(
         (data?.student_performance || []).filter(s => {
             const matchesSearch = s.name.toLowerCase().includes(matrixSearch.toLowerCase()) || s.lrn.includes(matrixSearch);
             const matchesStatus = matrixStatusFilter === "all" || normalizeStatus(s.predicted_status) === matrixStatusFilter;
-            const matchesActualStatus = matrixActualStatusFilter === "all" || (s.actual_status && normalizeStatus(s.actual_status) === matrixActualStatusFilter);
-            const matchesIntervention = matrixInterventionFilter === "all" || Object.keys(s.prediction_intervention).includes(matrixInterventionFilter);
-            const matchesActualIntervention = matrixActualInterventionFilter === "all" || (s.actual_intervention && Object.keys(s.actual_intervention).includes(matrixActualInterventionFilter));
-            return matchesSearch && matchesStatus && matchesActualStatus && matchesIntervention && matchesActualIntervention;
+            return matchesSearch && matchesStatus;
         })
     );
 
@@ -532,7 +514,7 @@ export default function AnalysisDetailPage() {
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                             {[
                                 { title: "Average Class Raw Score", value: data.statistics?.mean.toFixed(2), icon: TrendingUp, color: "blue", desc: "Mean raw score of learners based on the formative assessment", help: "The combined mean score of all students across all formative assessments recorded in this document." },
-                                { title: "Target Score Threshold", value: (data.statistics?.mean_passing_threshold ? (data.statistics.mean_passing_threshold * 70 / 75) : 0).toFixed(2), icon: AlertCircle, color: "amber", desc: "Minimum score equivalent to the 70% target level", help: "Minimum score equivalent to the 70% target level" },
+                                { title: "Target Score Threshold", value: (data.statistics?.mean_passing_threshold ? data.statistics.mean_passing_threshold : 0).toFixed(2), icon: AlertCircle, color: "amber", desc: "Minimum score equivalent to the 70% target level", help: "Minimum score equivalent to the 70% target level" },
                                 { title: "Predicted Post-Test Performance", value: avgPredictedPoints.toFixed(1), icon: BrainCircuit, color: "indigo", desc: "Estimated learner performance after instructional intervention", help: "The average score our ARIMA model predicts the entire class will achieve in the upcoming Post-Test based on historical data." },
                                 { title: "Learners Reaching Target", value: `${data.student_performance.length > 0 ? (data.student_performance.filter(s => (s.passing_rate || 0) >= 70).length / data.student_performance.length * 100).toFixed(0) : 0}%`, icon: CheckCircle2, color: "emerald", desc: "Percentage of learners who met or exceeded the 70% target threshold", help: "Percentage of students who maintain a passing rate of 70% or higher across their assessments." },
                             ].map((stat, idx) => (
@@ -622,7 +604,7 @@ export default function AnalysisDetailPage() {
                                                                         </div>
                                                                         <div className="text-right">
                                                                             <p className="text-sm font-black text-red-600">Score: {student.predicted_score?.toFixed(1)}</p>
-                                                                            <p className="text-[9px] font-bold text-slate-400 uppercase mt-0.5">Predicted Fail</p>
+                                                                            <p className="text-[9px] font-bold text-slate-400 uppercase mt-0.5">Predicted Priority Support Learner</p>
                                                                         </div>
                                                                     </div>
                                                                     {Object.values(student.prediction_intervention).length > 0 && (
@@ -819,40 +801,6 @@ export default function AnalysisDetailPage() {
                                                             <SelectItem value="Mastery Learners" className="rounded-xl font-bold text-xs py-2 text-emerald-600">Mastery Learners</SelectItem>
                                                             <SelectItem value="Monitoring Learners" className="rounded-xl font-bold text-xs py-2 text-amber-500">Monitoring Learners</SelectItem>
                                                             <SelectItem value="Priority Support Learners" className="rounded-xl font-bold text-xs py-2 text-red-600">Priority Support Learners</SelectItem>
-                                                        </SelectContent>
-                                                    </Select>
-                                                    <Select value={matrixActualStatusFilter} onValueChange={setMatrixActualStatusFilter}>
-                                                        <SelectTrigger className="w-52 h-11 rounded-2xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700 hover:border-emerald-300 transition-all">
-                                                            <div className="flex items-center gap-2 min-w-0 text-left">
-                                                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                                                                <div className="truncate pr-2">
-                                                                    <SelectValue placeholder="Actual performance Level" />
-                                                                </div>
-                                                            </div>
-                                                        </SelectTrigger>
-                                                        <SelectContent className="rounded-2xl border-slate-200 shadow-2xl p-1">
-                                                            <SelectItem value="all" className="rounded-xl font-bold text-xs py-2">All Actual Statuses</SelectItem>
-                                                            <SelectItem value="Mastery Learners" className="rounded-xl font-bold text-xs py-2 text-emerald-600">Actual Mastery Learners</SelectItem>
-                                                            <SelectItem value="Monitoring Learners" className="rounded-xl font-bold text-xs py-2 text-amber-500">Actual Monitoring Learners</SelectItem>
-                                                            <SelectItem value="Priority Support Learners" className="rounded-xl font-bold text-xs py-2 text-rose-600">Actual Priority Support Learners</SelectItem>
-                                                        </SelectContent>
-                                                    </Select>
-                                                    <Select value={matrixActualInterventionFilter} onValueChange={setMatrixActualInterventionFilter}>
-                                                        <SelectTrigger className="w-64 h-11 rounded-2xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700 hover:border-emerald-300 transition-all">
-                                                            <div className="flex items-center gap-2 min-w-0 text-left">
-                                                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                                                                <div className="truncate pr-2">
-                                                                    <SelectValue placeholder="Actual Strategy" />
-                                                                </div>
-                                                            </div>
-                                                        </SelectTrigger>
-                                                        <SelectContent className="rounded-2xl border-slate-200 shadow-2xl p-1 max-h-[300px]">
-                                                            <SelectItem value="all" className="rounded-xl font-bold text-xs py-2">All Actual Interventions</SelectItem>
-                                                            {actualInterventionLabels.map(label => (
-                                                                <SelectItem key={label} value={label} className="rounded-xl font-bold text-xs py-2">
-                                                                    {label}
-                                                                </SelectItem>
-                                                            ))}
                                                         </SelectContent>
                                                     </Select>
                                                 </div>
@@ -1154,9 +1102,12 @@ export default function AnalysisDetailPage() {
                                         />
                                     </div>
                                 </div>
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full bg-slate-50/50 p-6 rounded-2xl border border-slate-100">
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Predicted Performance</label>
+                                <div className="flex flex-col md:flex-row items-stretch md:items-center gap-4 w-full bg-slate-50/50 p-5 rounded-2xl border border-slate-100/85">
+                                    <div className="flex-1 space-y-1.5">
+                                        <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest px-1 flex items-center gap-1.5">
+                                            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span>
+                                            Predicted Performance
+                                        </label>
                                         <Select value={statusFilter} onValueChange={setStatusFilter}>
                                             <SelectTrigger className="w-full h-11 rounded-xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700">
                                                 <SelectValue placeholder="All Performance Levels" />
@@ -1169,27 +1120,18 @@ export default function AnalysisDetailPage() {
                                             </SelectContent>
                                         </Select>
                                     </div>
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Pre Predicted Strategy</label>
-                                        <Select value={interventionFilter} onValueChange={setInterventionFilter}>
-                                            <SelectTrigger className="w-full h-11 rounded-xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700">
-                                                <div className="flex items-center gap-2 truncate">
-                                                    <BrainCircuit className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
-                                                    <SelectValue placeholder="Pre Predicted Interventions" />
-                                                </div>
-                                            </SelectTrigger>
-                                            <SelectContent className="rounded-xl border-slate-200 shadow-xl p-2 max-h-[300px]">
-                                                <SelectItem value="all" className="font-bold rounded-lg h-9">Pre Predicted Interventions</SelectItem>
-                                                {interventionLabels.map(label => (
-                                                    <SelectItem key={label} value={label} className="font-bold rounded-lg h-9">
-                                                        {mapIntervention(label).label}
-                                                    </SelectItem>
-                                                ))}
-                                            </SelectContent>
-                                        </Select>
+                                    
+                                    <div className="flex items-center justify-center px-2 text-slate-400 font-bold text-xs uppercase tracking-widest select-none">
+                                        <span className="bg-slate-50 px-3 py-1 rounded-full text-[10px] text-slate-500 font-black border border-slate-200/60 shadow-sm">
+                                            AND
+                                        </span>
                                     </div>
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Actual Outcome</label>
+
+                                    <div className="flex-1 space-y-1.5">
+                                        <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest px-1 flex items-center gap-1.5">
+                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                                            Actual Outcome
+                                        </label>
                                         <Select value={actualStatusFilter} onValueChange={setActualStatusFilter}>
                                             <SelectTrigger className="w-full h-11 rounded-xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700">
                                                 <div className="flex items-center gap-2 truncate">
@@ -1202,25 +1144,6 @@ export default function AnalysisDetailPage() {
                                                 <SelectItem value="Mastery Learners" className="font-bold rounded-lg h-9 text-emerald-600">Actual Mastery Learners</SelectItem>
                                                 <SelectItem value="Monitoring Learners" className="font-bold rounded-lg h-9 text-amber-500">Actual Monitoring Learners</SelectItem>
                                                 <SelectItem value="Priority Support Learners" className="font-bold rounded-lg h-9 text-rose-600">Actual Priority Support Learners</SelectItem>
-                                            </SelectContent>
-                                        </Select>
-                                    </div>
-                                    <div className="space-y-1.5">
-                                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Recommended Post Strategy</label>
-                                        <Select value={actualInterventionFilter} onValueChange={setActualInterventionFilter}>
-                                            <SelectTrigger className="w-full h-11 rounded-xl border-slate-200 bg-white shadow-sm font-bold text-xs text-slate-700">
-                                                <div className="flex items-center gap-2 truncate">
-                                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                                                    <SelectValue placeholder="Recommended Post Interventions" />
-                                                </div>
-                                            </SelectTrigger>
-                                            <SelectContent className="rounded-xl border-slate-200 shadow-xl p-2 max-h-[300px]">
-                                                <SelectItem value="all" className="font-bold rounded-lg h-9">All Actual Interventions</SelectItem>
-                                                {actualInterventionLabels.map(label => (
-                                                    <SelectItem key={label} value={label} className="font-bold rounded-lg h-9">
-                                                        {mapIntervention(label).label}
-                                                    </SelectItem>
-                                                ))}
                                             </SelectContent>
                                         </Select>
                                     </div>
@@ -1356,7 +1279,7 @@ export default function AnalysisDetailPage() {
                                                                 const isPriority = status === 'Priority Support Learners';
                                                                 const isMastery = status === 'Mastery Learners';
                                                                 return (
-                                                                    <Badge className={`px-4 py-1 rounded-full border shadow-none font-black text-[10px] uppercase tracking-widest ${isMastery ? 'bg-emerald-50 text-emerald-600 border-emerald-100' :
+                                                                    <Badge variant="outline" className={`px-4 py-1 rounded-full shadow-none font-black text-[10px] uppercase tracking-widest hover:bg-inherit ${isMastery ? 'bg-emerald-50 text-emerald-600 border-emerald-100' :
                                                                             isPriority ? 'bg-red-50 text-red-600 border-red-100' :
                                                                                 'bg-amber-50 text-amber-600 border-amber-100'
                                                                         }`}>
@@ -1401,7 +1324,7 @@ export default function AnalysisDetailPage() {
                                                                     const isPriority = status === 'Priority Support Learners';
                                                                     const isMastery = status === 'Mastery Learners';
                                                                     return (
-                                                                        <Badge className={`px-4 py-1 rounded-full border shadow-none font-black text-[10px] uppercase tracking-widest ${isMastery ? 'bg-emerald-100 text-emerald-700 border-emerald-200' :
+                                                                        <Badge variant="outline" className={`px-4 py-1 rounded-full shadow-none font-black text-[10px] uppercase tracking-widest hover:bg-inherit ${isMastery ? 'bg-emerald-100 text-emerald-700 border-emerald-200' :
                                                                                 isPriority ? 'bg-rose-100 text-rose-700 border-rose-200' :
                                                                                     'bg-amber-100 text-amber-700 border-amber-200'
                                                                             }`}>
@@ -1434,7 +1357,7 @@ export default function AnalysisDetailPage() {
                                                             )}
                                                         </TableCell>
                                                         <TableCell className="pr-8 bg-indigo-50/10 text-center">
-                                                            <Badge className={`px-3 py-1.5 rounded-full border shadow-none font-bold text-[10px] leading-tight ${getValidationLabelStyle(validationLabel)}`}>
+                                                            <Badge variant="outline" className={`px-3 py-1.5 rounded-full shadow-none font-bold text-[10px] leading-tight hover:bg-inherit ${getValidationLabelStyle(validationLabel)}`}>
                                                                 {validationLabel}
                                                             </Badge>
                                                         </TableCell>
@@ -1487,7 +1410,6 @@ export default function AnalysisDetailPage() {
                                             <TabsList className="bg-slate-100/80 p-1 h-10 rounded-xl">
                                                 <TabsTrigger value="bar" className="rounded-lg text-xs font-bold px-4 h-8">Target Attainment</TabsTrigger>
                                                 <TabsTrigger value="ave" className="rounded-lg text-xs font-bold px-4 h-8">Mean Topic Score</TabsTrigger>
-                                                <TabsTrigger value="radar" className="rounded-lg text-xs font-bold px-4 h-8">Competency Performance Map</TabsTrigger>
                                             </TabsList>
                                         </div>
                                     </CardHeader>
@@ -1569,28 +1491,6 @@ export default function AnalysisDetailPage() {
                                                         })}
                                                     </Bar>
                                                 </BarChart>
-                                            </ResponsiveContainer>
-                                        </TabsContent>
-
-                                        <TabsContent value="radar" className="h-full mt-0 animate-in fade-in duration-500">
-                                            <ResponsiveContainer width="100%" height="100%">
-                                                <RadarChart cx="50%" cy="50%" outerRadius="75%" data={topicData.map(t => ({
-                                                    subject: t.topic,
-                                                    A: t.mastery_rate,
-                                                    fullMark: 100
-                                                }))}>
-                                                    <PolarGrid stroke="#e2e8f0" />
-                                                    <PolarAngleAxis dataKey="subject" tick={{ fill: "#64748b", fontSize: 10, fontWeight: "bold" }} />
-                                                    <PolarRadiusAxis angle={30} domain={[0, 100]} tick={{ fontSize: 9 }} />
-                                                    <Radar
-                                                        name="Target Attainment Rate (Mastery %)"
-                                                        dataKey="A"
-                                                        stroke="#6366f1"
-                                                        fill="#6366f1"
-                                                        fillOpacity={0.5}
-                                                    />
-                                                    <RechartsTooltip />
-                                                </RadarChart>
                                             </ResponsiveContainer>
                                         </TabsContent>
                                     </CardContent>

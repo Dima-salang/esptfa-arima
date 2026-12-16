@@ -11,5 +11,7 @@ db.sqlite3
 */logs
 *settings.py
 */password.txt
+*/backups
+*/db
 
 */migrations/__pycache__/
