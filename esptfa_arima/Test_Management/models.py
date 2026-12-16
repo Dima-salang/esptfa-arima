@@ -318,3 +318,101 @@ class AnalysisGroup(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+"""
+OPTIONAL ACTIVITIES
+- REMEDIAL
+- OPTIONAL
+"""
+
+
+# optional activity tied to a specific test topic and analysis document
+class OptionalActivity(models.Model):
+    optional_activity_id = models.AutoField(unique=True, primary_key=True)
+    analysis_document = models.ForeignKey(
+        AnalysisDocument, on_delete=models.CASCADE, related_name="optional_activities"
+    )
+    topic = models.ForeignKey(TestTopicMapping, on_delete=models.CASCADE)
+
+    # activity details
+    activity_title = models.CharField(max_length=100)
+    activity_description = models.TextField()
+    activity_type = models.CharField(max_length=20, choices=[("remedial", "Remedial"), ("optional", "Optional")])
+
+    # number of attempt
+    attempt_limit = models.IntegerField(default=1)
+
+    # metadata
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.activity_title} - {self.activity_type} for {self.analysis_document.analysis_doc_title}"
+
+    class Meta:
+        ordering = ["-created_at"]
+
+# specific questions, answers, attempt
+
+class OptionalActivityAttempt(models.Model):
+    attempt_id = models.AutoField(unique=True, primary_key=True)
+    optional_activity = models.ForeignKey(
+        OptionalActivity, on_delete=models.CASCADE, related_name="activity_attempts"
+    )
+    student = models.ForeignKey(Student, on_delete=models.CASCADE)
+    score = models.FloatField(null=True, blank=True)
+    attempt_date = models.DateTimeField(auto_now_add=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.student.full_name} - Attempt for {self.optional_activity.activity_title}"
+    class Meta:
+        ordering = ["-attempt_date"]
+
+class OptionalActivityQuestion(models.Model):
+    question_id = models.AutoField(unique=True, primary_key=True)
+    optional_activity = models.ForeignKey(
+        OptionalActivity, on_delete=models.CASCADE, related_name="activity_questions"
+    )
+    question_type = models.CharField(max_length=20, choices=[("multiple_choice", "Multiple Choice"), ("true_false", "True/False"), ("short_answer", "Short Answer")])
+    # multiple choice# multiple choice
+    question_text = models.TextField()
+    question_choices = models.JSONField(null=True, blank=True)  # for multiple choice questions
+    correct_answer = models.TextField()
+    max_score = models.FloatField(default=1.0)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Question for {self.optional_activity.activity_title}: {self.question_text[:50]}..."
+    class Meta:
+        ordering = ["-question_id"]
+
+
+class OptionalActivityAnswer(models.Model):
+    answer_id = models.AutoField(unique=True, primary_key=True)
+    optional_activity_question = models.ForeignKey(
+        OptionalActivityQuestion, on_delete=models.CASCADE, related_name="question_answers"
+    )
+    optional_activity_attempt = models.ForeignKey(
+        OptionalActivityAttempt, on_delete=models.CASCADE, related_name="attempt_answers")
+    student = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name="student_answers"
+    )
+    answer_text = models.TextField(null=True, blank=True)  # for short answer questions
+    answer_choice = models.TextField(null=True, blank=True)  # for multiple choice questions
+    score_awarded = models.FloatField(null=True, blank=True)
+    is_correct = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Answer by {self.student.full_name} for Question: {self.optional_activity_question.question_text[:50]}..."
+    class Meta:
+        ordering = ["-answer_id", "-updated_at"]
+
+

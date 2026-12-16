@@ -54,6 +54,7 @@ EVENTSTREAM_REDIS = {
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
+AI_MODEL_ENCRYPTION_KEY = os.getenv("AI_MODEL_ENCRYPTION_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -82,13 +83,6 @@ MEDIA_URL = "/media/"
 # Media files will be stored in the "media" folder
 MEDIA_ROOT = os.path.join(BASE_DIR, "media")
 
-# CELERY CONFIG
-# Redis as message broker
-CELERY_BROKER_URL = "redis://redis:6379/0"
-CELERY_ACCEPT_CONTENT = ["json"]
-CELERY_TASK_SERIALIZER = "json"
-
-
 # Application definition
 
 INSTALLED_APPS = [
@@ -108,6 +102,7 @@ INSTALLED_APPS = [
     "arima_model",
     "Test_Management",
     "Authentication",
+    "AI_Module",
 ]
 
 MIDDLEWARE = [

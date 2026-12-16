@@ -1,3 +1,21 @@
+### December 12, 2026
+- change "Post Test" to "Summative Test" in frontend - DONE
+- integrate generation of remedial activities per topic
+  - 5-10 questions per topic
+  - generated for support learners.
+  - when to generate?
+    - generate at generation of report?
+      - slower
+  - how to generate?
+    - litellm?
+      - easier integration
+    - bundle all topics and generate at bulk?
+  - show at dashboard who has taken their remedial activity and those who haven't
+  - show at student test result view
+  - need testing interface for student
+  - need editing interface for teacher to edit and check the questions for the remedial activity
+
+
 Sprint
 screenshots
 docker

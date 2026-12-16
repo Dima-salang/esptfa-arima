@@ -12,6 +12,7 @@ from django.views.generic import ListView, DetailView
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.db.models import Avg, Max, Min, F, ExpressionWrapper, FloatField
 import logging
+from typing import TypedDict, cast
 from django.db import transaction
 from django.core.files.base import ContentFile
 from utils.decorators.decorators import teacher_required
@@ -35,6 +36,22 @@ from .services.analysis_doc_service import (
 )
 from django_filters.rest_framework import DjangoFilterBackend
 from enum import Enum
+
+from pydantic import ValidationError as PydanticValidationError
+from AI_Module.errors import AIConfigurationError, AIProviderError
+from Test_Management.prompt_template import ActivityType
+from .services.optional_activity_generation_service import (
+    generate_and_save_optional_activities,
+)
+
+
+class OptionalActivityGenerationRequestData(TypedDict):
+    analysis_document_id: int
+    topic_mapping_ids: list[int]
+    activity_type: ActivityType
+    question_count_per_topic: int
+    attempt_limit: int
+    teacher_instructions: str | None
 
 
 # enum for intervention
@@ -767,3 +784,303 @@ class AnalysisGroupViewSet(viewsets.ModelViewSet):
             return Response(
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+"""
+OPTIONAL ACTIVITIES
+"""
+
+class OptionalActivityViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivity.objects.all()
+    serializer_class = OptionalActivitySerializer
+    permission_classes = [permissions.IsAuthenticated, IsTeacher]
+
+    def get_queryset(self):
+        queryset = OptionalActivity.objects.all()
+
+        if not self.request.user.is_superuser:
+            queryset = queryset.filter(
+                analysis_document__teacher=self.request.user
+            )
+
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if analysis_document_id:
+            queryset = queryset.filter(
+                analysis_document_id=analysis_document_id
+            )
+
+        return queryset
+
+    # create a new optional activity
+    def create(self, request, *args, **kwargs):
+        try:
+            analysis_document_id = request.data.get("analysis_document_id")
+            activity_title = request.data.get("activity_title") or request.data.get(
+                "activity_name"
+            )
+            activity_description = request.data.get(
+                "activity_description"
+            ) or request.data.get("description")
+            activity_type = request.data.get("activity_type")
+            topic_id = request.data.get("topic")
+
+            if not all(
+                [
+                    analysis_document_id,
+                    activity_title,
+                    activity_description,
+                    activity_type,
+                    topic_id,
+                ]
+            ):
+                return Response(
+                    {"error": "All fields are required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            analysis_document = AnalysisDocument.objects.get(
+                pk=analysis_document_id
+            )
+            topic = TestTopicMapping.objects.get(
+                pk=topic_id,
+                analysis_document=analysis_document,
+            )
+
+            optional_activity = OptionalActivity.objects.create(
+                analysis_document=analysis_document,
+                topic=topic,
+                activity_title=activity_title,
+                activity_description=activity_description,
+                activity_type=activity_type,
+                attempt_limit=request.data.get("attempt_limit", 1),
+            )
+
+            serializer = self.get_serializer(optional_activity)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        except AnalysisDocument.DoesNotExist:
+            return Response(
+                {"error": "Analysis document not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except TestTopicMapping.DoesNotExist:
+            return Response(
+                {"error": "Topic mapping not found for this analysis document"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as e:
+            logger.error(f"Error creating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def update(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            serializer = self.get_serializer(
+                optional_activity, data=request.data, partial=True
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            return Response(serializer.data)
+        # validation error
+        except serializers.ValidationError as ve:
+            return Response(
+                {"error": ve.detail}, status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Error updating optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            optional_activity = self.get_object()
+            optional_activity.delete()
+            return Response(
+                {"message": "Optional activity deleted successfully"},
+                status=status.HTTP_204_NO_CONTENT,
+            )
+        except Exception as e:
+            logger.error(f"Error deleting optional activity: {e}")
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=["post"])
+    def ai_generate(self, request):
+        request_serializer = OptionalActivityGenerationRequestSerializer(
+            data=request.data
+        )
+        request_serializer.is_valid(raise_exception=True)
+        request_data = cast(
+            OptionalActivityGenerationRequestData,
+            request_serializer.validated_data,
+        )
+
+        analysis_documents = AnalysisDocument.objects.all()
+        if not request.user.is_superuser:
+            analysis_documents = analysis_documents.filter(
+                teacher_id=request.user.pk
+            )
+        analysis_document = get_object_or_404(
+            analysis_documents, pk=request_data["analysis_document_id"]
+        )
+
+        topic_mappings_by_id = {
+            topic_mapping.mapping_id: topic_mapping
+            for topic_mapping in TestTopicMapping.objects.filter(
+                analysis_document=analysis_document,
+                mapping_id__in=request_data["topic_mapping_ids"],
+            ).select_related("topic", "topic__subject")
+        }
+        if set(topic_mappings_by_id) != set(request_data["topic_mapping_ids"]):
+            return Response(
+                {"detail": "One or more topics do not belong to this document."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        topic_mappings = [
+            topic_mappings_by_id[mapping_id]
+            for mapping_id in request_data["topic_mapping_ids"]
+        ]
+        try:
+            activities = generate_and_save_optional_activities(
+                analysis_document=analysis_document,
+                topic_mappings=topic_mappings,
+                activity_type=request_data["activity_type"],
+                question_count_per_topic=request_data[
+                    "question_count_per_topic"
+                ],
+                attempt_limit=request_data["attempt_limit"],
+                teacher_instructions=request_data["teacher_instructions"],
+            )
+        except AIConfigurationError as exc:
+            logger.warning("AI activity generation is not configured: %s", exc)
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except AIProviderError:
+            logger.exception("AI provider failed to generate optional activities.")
+            return Response(
+                {
+                    "detail": (
+                        "The AI provider could not generate the requested activities."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except (PydanticValidationError, ValueError):
+            logger.exception("AI returned invalid optional activity content.")
+            return Response(
+                {
+                    "detail": (
+                        "The AI returned invalid activity content; nothing was saved."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except Exception:
+            logger.exception("Unexpected failure while generating optional activities.")
+            return Response(
+                {"detail": "Activity generation failed unexpectedly. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "activities": OptionalActivityWithQuestionsSerializer(
+                    activities, many=True
+                ).data
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAttempt.objects.all()
+    serializer_class = OptionalActivityAttemptSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAttempt.objects.all()
+
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, "student"):
+            serializer.save(student=self.request.user.student)
+        else:
+            serializer.save()
+
+
+class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityQuestion.objects.all()
+    serializer_class = OptionalActivityQuestionSerializer
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsTeacher()]
+
+    def get_queryset(self):
+        queryset = OptionalActivityQuestion.objects.all()
+        optional_activity_id = self.request.query_params.get(
+            "optional_activity_id"
+        )
+        if optional_activity_id:
+            queryset = queryset.filter(optional_activity_id=optional_activity_id)
+
+        if self.request.user.is_superuser:
+            return queryset
+        if hasattr(self.request.user, "student"):
+            return queryset.filter(
+                optional_activity__analysis_document__section=self.request.user.student.section
+            )
+        return queryset.filter(
+            optional_activity__analysis_document__teacher=self.request.user
+        )
+
+
+class OptionalActivityAnswerViewSet(viewsets.ModelViewSet):
+    queryset = OptionalActivityAnswer.objects.all()
+    serializer_class = OptionalActivityAnswerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = OptionalActivityAnswer.objects.all()
+
+        attempt_id = self.request.query_params.get("optional_activity_attempt_id")
+        if attempt_id:
+            queryset = queryset.filter(optional_activity_attempt_id=attempt_id)
+
+        if hasattr(user, "student"):
+            return queryset.filter(student=user.student)
+        if not user.is_superuser:
+            return queryset.filter(
+                optional_activity_attempt__optional_activity__analysis_document__teacher=user
+            )
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, "student"):
+            serializer.save(student=self.request.user.student)
+        else:
+            serializer.save()
+
