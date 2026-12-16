@@ -1,9 +1,10 @@
-from ai_provider_interface import AIProviderInterface, GenerateParams
 from google import genai
 from google.genai import types
-from errors import OutputShapeValidationError
-import pydantic
+from google.genai.errors import APIError
+from pydantic import ValidationError
 
+from ..errors import AIProviderError, OutputShapeValidationError
+from .ai_provider_interface import AIProviderInterface, GenerateParams
 
 
 class GoogleAIProvider(AIProviderInterface):
@@ -13,22 +14,28 @@ class GoogleAIProvider(AIProviderInterface):
         self.model_name = model_name
 
     def generate_text(self, params: GenerateParams) -> str:
-        """
-        Generates text using the Google AI model based on the provided parameters.
-        """
-        response = self.client.models.generate_content( 
-            model=self.model_name, 
-            contents=params.prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=list[params.output_shape],
-            ),
-        )
-
-        # validate the response
         try:
-            response = params.output_shape.model_validate_json(response.model_dump_json())
-        except pydantic.ValidationError as e:
-            raise OutputShapeValidationError(f"Response validation failed. Please try again.")
-        
-        return response.model_dump_json()
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=params.prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=params.output_shape,
+                    max_output_tokens=params.max_tokens,
+                    temperature=params.temperature,
+                ),
+            )
+        except APIError as exc:
+            raise AIProviderError("The Google AI request failed.") from exc
+
+        if response.text is None:
+            raise AIProviderError("Google AI returned no text for the structured response.")
+
+        try:
+            validated_response = params.output_shape.model_validate_json(response.text)
+        except ValidationError as exc:
+            raise OutputShapeValidationError(
+                "Google AI returned content that did not match the requested schema."
+            ) from exc
+
+        return validated_response.model_dump_json()

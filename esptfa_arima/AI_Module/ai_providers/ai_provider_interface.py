@@ -1,15 +1,13 @@
-import pydantic
-from typing import Optional, Annotated
 from abc import ABC, abstractmethod
 
-# generate params
-class GenerateParams(pydantic.BaseModel):
-    prompt: str
-    max_tokens:  Annotated[int, pydantic.Field(..., description="The maximum number of tokens to generate.")]
-    temperature: Annotated[float, pydantic.Field(..., description="The temperature for text generation.")] = 0.3
+from pydantic import BaseModel, Field
 
-    # what the ai should output
-    output_shape: type[pydantic.BaseModel] = pydantic.Field(..., description="The expected output shape of the AI model.")
+
+class GenerateParams(BaseModel):
+    prompt: str = Field(min_length=1)
+    max_tokens: int = Field(gt=0)
+    temperature: float = Field(default=0.3, ge=0, le=2)
+    output_shape: type[BaseModel]
 
 
 # provider interface
@@ -19,4 +17,4 @@ class AIProviderInterface(ABC):
 
     @abstractmethod
     def generate_text(self, params: GenerateParams) -> str:
-        raise NotImplementedError("Subclasses must implement this method.")
+        ...
