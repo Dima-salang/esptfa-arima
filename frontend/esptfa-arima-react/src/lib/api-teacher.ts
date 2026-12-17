@@ -57,6 +57,16 @@ export interface AnalysisDocument {
   };
 }
 
+export type RemedialActivityGenerationResult =
+  | { status: "generated"; count: number }
+  | { status: "skipped"; count: 0 }
+  | { status: "failed"; detail: string };
+
+export interface AnalysisDocumentCreationResult {
+  analysis_document_id: number;
+  remedial_activity_generation: RemedialActivityGenerationResult;
+}
+
 export interface AnalysisGroup {
   group_id: number;
   group_name: string;
@@ -291,7 +301,9 @@ export const updateTestDraft = async (id: string, data: Partial<TestDraft>) => {
   return response.data;
 };
 
-export const createAnalysisDocument = async (testDraftId: string) => {
+export const createAnalysisDocument = async (
+  testDraftId: string,
+): Promise<AnalysisDocumentCreationResult> => {
   const response = await api.post("/analysis-document/", {
     test_draft_id: testDraftId,
   });

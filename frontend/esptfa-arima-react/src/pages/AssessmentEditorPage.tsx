@@ -434,10 +434,25 @@ export default function AssessmentEditorPage() {
             });
 
             // Create Analysis Document from Draft
-            await createAnalysisDocument(draftId);
+            const result = await createAnalysisDocument(draftId);
 
             setIsFinalizeDialogOpen(false);
-            toast.success("Assessment finalized and analysis generated!");
+            if (result.remedial_activity_generation.status === "failed") {
+                toast.warning(
+                    "Report generated, but remedial activities could not be generated.",
+                    {
+                        description: `${result.remedial_activity_generation.detail} You can retry from the report's Remedial Activities page.`,
+                    },
+                );
+            } else if (result.remedial_activity_generation.status === "generated") {
+                toast.success(
+                    `Assessment finalized. Generated ${result.remedial_activity_generation.count} remedial activities for topics needing support.`,
+                );
+            } else {
+                toast.success(
+                    "Assessment finalized and analysis generated. No remedial activities were needed.",
+                );
+            }
             navigate("/dashboard");
         } catch (err) {
             console.error("Failed to finalize", err);
