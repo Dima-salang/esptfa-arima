@@ -42,6 +42,7 @@ from AI_Module.errors import AIConfigurationError, AIProviderError
 from Test_Management.prompt_template import ActivityType
 from .services.optional_activity_generation_service import (
     generate_and_save_optional_activities,
+    generate_remedial_activities_for_support_topics,
 )
 
 
@@ -61,6 +62,44 @@ class InterventionEnum(Enum):
     PRACTICE_ACTIVITY = "Practice Activity"
     TUTORIAL = "Tutorial"
     NA = "N/A"
+
+
+def generate_automatic_remedial_activities(
+    document: AnalysisDocument,
+) -> dict[str, str | int]:
+    try:
+        activities = generate_remedial_activities_for_support_topics(document)
+    except AIConfigurationError as exc:
+        logger.warning(
+            "Automatic remedial activity generation is not configured: %s", exc
+        )
+        return {
+            "status": "failed",
+            "detail": "AI activity generation is not configured.",
+        }
+    except AIProviderError:
+        logger.exception("AI provider failed to generate remedial activities.")
+        return {
+            "status": "failed",
+            "detail": "The AI provider could not generate remedial activities.",
+        }
+    except (PydanticValidationError, ValueError):
+        logger.exception("AI returned invalid automatic remedial activity content.")
+        return {
+            "status": "failed",
+            "detail": "The AI returned invalid activity content.",
+        }
+    except Exception:
+        logger.exception("Unexpected failure while generating remedial activities.")
+        return {
+            "status": "failed",
+            "detail": "Automatic remedial activity generation failed.",
+        }
+
+    return {
+        "status": "generated" if activities else "skipped",
+        "count": len(activities),
+    }
 
 
 class AnalysisDocumentViewSet(viewsets.ModelViewSet):
@@ -125,11 +164,15 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
 
             # Start ARIMA process
             start_arima_model(document)
+            remedial_activity_generation = generate_automatic_remedial_activities(
+                document
+            )
 
             return Response(
                 {
                     "message": "Analysis document created successfully",
                     "analysis_document_id": document.analysis_document_id,
+                    "remedial_activity_generation": remedial_activity_generation,
                 },
                 status=status.HTTP_201_CREATED,
             )

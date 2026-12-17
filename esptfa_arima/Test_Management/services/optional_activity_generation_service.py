@@ -1,8 +1,10 @@
 from django.db import transaction
+from django.db.models import F
 
 from AI_Module.services import generate_structured_response
 from ..models import (
     AnalysisDocument,
+    FormativeAssessmentScore,
     OptionalActivity,
     OptionalActivityQuestion,
     TestTopicMapping,
@@ -13,6 +15,8 @@ from ..prompt_template import (
     PromptTemplate,
     TopicPromptContext,
 )
+
+AUTO_REMEDIAL_QUESTION_COUNT = 5
 
 
 def generate_and_save_optional_activities(
@@ -78,3 +82,37 @@ def generate_and_save_optional_activities(
             created_activities.append(activity)
 
     return created_activities
+
+
+def generate_remedial_activities_for_support_topics(
+    analysis_document: AnalysisDocument,
+) -> list[OptionalActivity]:
+    support_topic_mapping_ids = FormativeAssessmentScore.objects.filter(
+        analysis_document=analysis_document,
+        topic_mapping__isnull=False,
+        score__lt=F("passing_threshold"),
+    ).values_list("topic_mapping_id", flat=True)
+    existing_remedial_topic_ids = OptionalActivity.objects.filter(
+        analysis_document=analysis_document,
+        activity_type="remedial",
+    ).values_list("topic_id", flat=True)
+    support_topics = list(
+        TestTopicMapping.objects.filter(
+            analysis_document=analysis_document,
+            mapping_id__in=support_topic_mapping_ids,
+        )
+        .exclude(mapping_id__in=existing_remedial_topic_ids)
+        .select_related("topic", "topic__subject")
+        .order_by("mapping_id")
+    )
+    if not support_topics:
+        return []
+
+    return generate_and_save_optional_activities(
+        analysis_document=analysis_document,
+        topic_mappings=support_topics,
+        activity_type="remedial",
+        question_count_per_topic=AUTO_REMEDIAL_QUESTION_COUNT,
+        attempt_limit=1,
+        teacher_instructions=None,
+    )
