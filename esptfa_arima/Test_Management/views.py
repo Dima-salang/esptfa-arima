@@ -67,39 +67,66 @@ class InterventionEnum(Enum):
 def generate_automatic_remedial_activities(
     document: AnalysisDocument,
 ) -> dict[str, str | int]:
+    logger.info(
+        "Starting automatic remedial activity generation: document_id=%s",
+        document.pk,
+    )
     try:
         activities = generate_remedial_activities_for_support_topics(document)
     except AIConfigurationError as exc:
         logger.warning(
-            "Automatic remedial activity generation is not configured: %s", exc
+            "Automatic remedial activity generation is not configured: "
+            "document_id=%s error=%s",
+            document.pk,
+            exc,
         )
         return {
             "status": "failed",
             "detail": "AI activity generation is not configured.",
         }
     except AIProviderError:
-        logger.exception("AI provider failed to generate remedial activities.")
+        logger.exception(
+            "AI provider failed to generate remedial activities: document_id=%s",
+            document.pk,
+        )
         return {
             "status": "failed",
             "detail": "The AI provider could not generate remedial activities.",
         }
     except (PydanticValidationError, ValueError):
-        logger.exception("AI returned invalid automatic remedial activity content.")
+        logger.exception(
+            "AI returned invalid automatic remedial activity content: "
+            "document_id=%s",
+            document.pk,
+        )
         return {
             "status": "failed",
             "detail": "The AI returned invalid activity content.",
         }
     except Exception:
-        logger.exception("Unexpected failure while generating remedial activities.")
+        logger.exception(
+            "Unexpected failure while generating remedial activities: "
+            "document_id=%s",
+            document.pk,
+        )
         return {
             "status": "failed",
             "detail": "Automatic remedial activity generation failed.",
         }
 
-    return {
+    activity_count = len(activities)
+    result = {
         "status": "generated" if activities else "skipped",
-        "count": len(activities),
+        "count": activity_count,
     }
+    logger.info(
+        "Automatic remedial activity generation completed: document_id=%s "
+        "status=%s activity_count=%d",
+        document.pk,
+        result["status"],
+        activity_count,
+    )
+    return result
 
 
 class AnalysisDocumentViewSet(viewsets.ModelViewSet):
