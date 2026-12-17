@@ -598,7 +598,7 @@ export default function AssessmentEditorPage() {
                                         </Select>
                                     </div>
                                     <div className="space-y-2">
-                                        <Label className="text-xs font-black text-slate-400 uppercase tracking-widest px-1">Post-Test Max Pts</Label>
+                                        <Label className="text-xs font-black text-slate-400 uppercase tracking-widest px-1">Summative Test Max Pts</Label>
                                         <Input
                                             type="number"
                                             value={postTestMaxScore}
@@ -644,7 +644,7 @@ export default function AssessmentEditorPage() {
                                         <Trophy className="h-4 w-4" /> {quarterName}
                                     </span>
                                     <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-indigo-600 text-white text-[11px] font-black tracking-wider uppercase border border-indigo-500 shadow-sm">
-                                        <Check className="h-4 w-4" /> Post-Test Max: {postTestMaxScore}
+                                        <Check className="h-4 w-4" /> Summative Test Max: {postTestMaxScore}
                                     </span>
                                 </div>
                             </div>
@@ -903,12 +903,12 @@ export default function AssessmentEditorPage() {
                             </div>
                             <DialogTitle className="text-2xl font-black text-slate-900 tracking-tight">Finalize Assessment</DialogTitle>
                             <DialogDescription className="text-slate-500 font-medium pt-2">
-                                Please confirm the Post-Test maximum score before submitting. This will lock the record and generate the analysis document.
+                                Please confirm the Summative Test maximum score before submitting. This will lock the record and generate the analysis document.
                             </DialogDescription>
                         </DialogHeader>
                         <div className="p-8 space-y-6">
                             <div className="space-y-3">
-                                <Label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Post-Test Max Score (Points)</Label>
+                                <Label className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-1">Summative Test Max Score (Points)</Label>
                                 <div className="relative group">
                                     <Input
                                         type="number"

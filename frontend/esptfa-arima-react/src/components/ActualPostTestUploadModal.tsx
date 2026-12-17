@@ -86,7 +86,7 @@ export default function ActualPostTestUploadModal({ analysisDocumentId, students
             <DialogTrigger asChild>
                 <Button className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold gap-2 rounded-xl shadow-lg shadow-indigo-200">
                     <Upload className="h-4 w-4" />
-                    Upload Post-Test Results
+                    Upload Summative Test Results
                 </Button>
             </DialogTrigger>
             <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden flex flex-col p-0 border-none rounded-[2rem] shadow-2xl">
@@ -95,10 +95,10 @@ export default function ActualPostTestUploadModal({ analysisDocumentId, students
                         <div>
                             <DialogTitle className="text-2xl font-black text-slate-900 flex items-center gap-3">
                                 <CheckCircle2 className="h-6 w-6 text-emerald-500" />
-                                Record Post-Test Results
+                                Record Summative Test Results
                             </DialogTitle>
                             <DialogDescription className="font-medium text-slate-500 mt-1">
-                                Enter the actual scores achieved by students in their post-test.
+                                Enter the actual scores achieved by students in their Summative Test.
                             </DialogDescription>
                         </div>
                         <div className="flex items-center gap-2 bg-white px-4 py-2 rounded-2xl ring-1 ring-slate-200 shadow-sm">

@@ -503,8 +503,8 @@ export default function StudentAnalysisPage() {
                             <div className="space-y-6 border-t border-slate-50 pt-6">
                                 <div className="space-y-2">
                                     <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center justify-between">
-                                        Predicted Post-Test Performance
-                                        <InfoTooltip content="Estimated post-test score based on formative assessment performance." />
+                                        Predicted Summative Test Performance
+                                        <InfoTooltip content="Estimated Summative Test score based on formative assessment performance." />
                                     </p>
                                     <div className="bg-indigo-600 p-6 rounded-3xl shadow-lg shadow-indigo-200 text-white relative overflow-hidden group">
                                         <div className="absolute inset-0 bg-gradient-to-br from-indigo-500 to-indigo-700 opacity-0 group-hover:opacity-100 transition-opacity" />

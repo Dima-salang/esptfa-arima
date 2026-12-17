@@ -522,7 +522,7 @@ export default function AnalysisDetailPage() {
                             {[
                                 { title: "Average Class Raw Score", value: data.statistics?.mean.toFixed(2), icon: TrendingUp, color: "blue", desc: "Mean raw score of learners based on the formative assessment", help: "The combined mean score of all students across all formative assessments recorded in this document." },
                                 { title: "Target Score Threshold", value: (data.statistics?.mean_passing_threshold ? data.statistics.mean_passing_threshold : 0).toFixed(2), icon: AlertCircle, color: "amber", desc: "Minimum score equivalent to the 70% target level", help: "Minimum score equivalent to the 70% target level" },
-                                { title: "Predicted Post-Test Performance", value: avgPredictedPoints.toFixed(1), icon: BrainCircuit, color: "indigo", desc: "Estimated learner performance after instructional intervention", help: "The average score our ARIMA model predicts the entire class will achieve in the upcoming Post-Test based on historical data." },
+                                { title: "Predicted Summative Test Performance", value: avgPredictedPoints.toFixed(1), icon: BrainCircuit, color: "indigo", desc: "Estimated learner performance after instructional intervention", help: "The average score our ARIMA model predicts the entire class will achieve in the upcoming Summative Test based on historical data." },
                                 { title: "Learners Reaching Target", value: `${data.student_performance.length > 0 ? (data.student_performance.filter(s => (s.passing_rate || 0) >= 70).length / data.student_performance.length * 100).toFixed(0) : 0}%`, icon: CheckCircle2, color: "emerald", desc: "Percentage of learners who met or exceeded the 70% target threshold", help: "Percentage of students who maintain a passing rate of 70% or higher across their assessments." },
                             ].map((stat, idx) => (
                                 <Card key={idx} className="border-none shadow-sm ring-1 ring-slate-200 rounded-2xl">
@@ -553,7 +553,7 @@ export default function AnalysisDetailPage() {
                                             Priority Support Learners for Intervention
                                             <Badge className="bg-red-500 text-white border-none px-2 py-0.5 text-[10px] animate-pulse">ACTION REQUIRED</Badge>
                                         </CardTitle>
-                                        <InfoTooltip content="These students are predicted to fail the upcoming post-test based on their current formative assessment performance." />
+                                        <InfoTooltip content="These students are predicted to fail the upcoming Summative Test based on their current formative assessment performance." />
                                     </div>
                                     <CardDescription className="text-red-600/70 font-medium italic">
                                         {data.student_performance.filter(s => normalizeStatus(s.predicted_status) === 'Priority Support Learners').length} learners scored below the 70% target threshold and are recommended for immediate instructional support.
@@ -1095,9 +1095,9 @@ export default function AnalysisDetailPage() {
                                     <div>
                                         <CardTitle className="text-2xl font-black flex items-center gap-3">
                                             Learner Performance and Intervention Registry
-                                            <InfoTooltip content="Comprehensive view of all students, their historical averages, and ARIMA model predictions for the upcoming post-test." />
+                                            <InfoTooltip content="Comprehensive view of all students, their historical averages, and ARIMA model predictions for the upcoming Summative Test." />
                                         </CardTitle>
-                                        <CardDescription>A record of learners’ formative assessment results, predicted performance, actual post-test outcomes, and recommended instructional support</CardDescription>
+                                        <CardDescription>A record of learners’ formative assessment results, predicted performance, actual Summative Test outcomes, and recommended instructional support</CardDescription>
                                     </div>
                                     <div className="relative w-full lg:w-80">
                                         <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -1187,7 +1187,7 @@ export default function AnalysisDetailPage() {
                                                 onClick={() => handleSort("predicted_score")}
                                             >
                                                 <div className="flex items-center justify-center gap-2">
-                                                    Predicted Post-Test Score
+                                                    Predicted Summative Test Score
                                                     <ArrowUpDown className="h-3 w-3 opacity-50" />
                                                 </div>
                                             </TableHead>
@@ -1207,7 +1207,7 @@ export default function AnalysisDetailPage() {
                                                 onClick={() => handleSort("actual_score")}
                                             >
                                                 <div className="flex items-center justify-center gap-2">
-                                                    Actual Post-Test Score
+                                                    Actual Summative Test Score
                                                     <ArrowUpDown className="h-3 w-3 opacity-50" />
                                                 </div>
                                             </TableHead>
@@ -1220,7 +1220,7 @@ export default function AnalysisDetailPage() {
                                                     <ArrowUpDown className="h-3 w-3 opacity-50" />
                                                 </div>
                                             </TableHead>
-                                            <TableHead className="font-black text-slate-700 w-[320px] uppercase text-[11px] tracking-widest text-center bg-emerald-50/30">Recommended Post-Test Intervention</TableHead>
+                                            <TableHead className="font-black text-slate-700 w-[320px] uppercase text-[11px] tracking-widest text-center bg-emerald-50/30">Recommended Summative Test Intervention</TableHead>
                                             <TableHead className="font-black text-slate-700 w-[250px] uppercase text-[11px] tracking-widest text-center pr-8 bg-indigo-50/20">Validation Label</TableHead>
                                         </TableRow>
                                     </TableHeader>
