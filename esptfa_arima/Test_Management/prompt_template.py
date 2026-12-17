@@ -173,7 +173,7 @@ class GeneratedOptionalActivity(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    topic_mapping_id: int = Field(gt=0)
+    topic_mapping_id: int = Field(ge=1)
     activity_title: str = Field(min_length=1, max_length=100)
     activity_description: str = Field(min_length=1)
     questions: list[GeneratedActivityQuestion] = Field(min_length=1, max_length=20)

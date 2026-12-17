@@ -1,5 +1,6 @@
 import json
 import logging
+from typing import Any
 
 from google import genai
 from google.genai import types
@@ -12,6 +13,29 @@ from .ai_provider_interface import AIProviderInterface, GenerateParams
 logger = logging.getLogger("arima_model")
 
 
+def _gemini_compatible_response_schema(
+    schema: dict[str, Any],
+) -> dict[str, Any]:
+    _adapt_gemini_schema(schema)
+    return schema
+
+
+def _adapt_gemini_schema(node: Any) -> None:
+    if isinstance(node, dict):
+        # Gemini's schema model is narrower; Pydantic still validates the full response.
+        node.pop("additionalProperties", None)
+        node.pop("default", None)
+        if "exclusiveMinimum" in node:
+            node["minimum"] = node.pop("exclusiveMinimum")
+        if "exclusiveMaximum" in node:
+            node["maximum"] = node.pop("exclusiveMaximum")
+        for value in node.values():
+            _adapt_gemini_schema(value)
+    elif isinstance(node, list):
+        for value in node:
+            _adapt_gemini_schema(value)
+
+
 class GoogleAIProvider(AIProviderInterface):
     def __init__(self, api_key: str, model_name: str):
         super().__init__(api_key)
@@ -21,7 +45,13 @@ class GoogleAIProvider(AIProviderInterface):
     def generate_text(self, params: GenerateParams) -> str:
         response_schema = params.output_shape.model_json_schema()
         logger.debug(
-            "Google AI response schema: output_model=%s schema=%s",
+            "Pydantic response schema: output_model=%s schema=%s",
+            params.output_shape.__name__,
+            json.dumps(response_schema, sort_keys=True),
+        )
+        response_schema = _gemini_compatible_response_schema(response_schema)
+        logger.debug(
+            "Gemini-compatible response schema: output_model=%s schema=%s",
             params.output_shape.__name__,
             json.dumps(response_schema, sort_keys=True),
         )
@@ -40,7 +70,7 @@ class GoogleAIProvider(AIProviderInterface):
                 contents=params.prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=params.output_shape,
+                    response_schema=response_schema,
                     max_output_tokens=params.max_tokens,
                     temperature=params.temperature,
                 ),

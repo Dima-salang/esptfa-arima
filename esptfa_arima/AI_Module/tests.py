@@ -1,11 +1,19 @@
+from unittest.mock import patch
+
 from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.contrib.auth.models import User
 from django.urls import reverse
+from google.genai import Client as GoogleGenAIClient
+from google.genai import types
+from google.genai._transformers import process_schema
 from rest_framework.test import APITestCase
 
+from Test_Management.prompt_template import GeneratedOptionalActivities
+from .ai_providers.ai_provider_interface import GenerateParams
+from .ai_providers.google_ai import GoogleAIProvider
 from .models import AIModel
 
 
@@ -108,3 +116,33 @@ class AIModelAPITests(APITestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 403)
+
+
+class GoogleAIResponseSchemaTests(SimpleTestCase):
+    @patch("AI_Module.ai_providers.google_ai.genai.Client")
+    def test_generate_text_passes_gemini_compatible_schema(self, mock_client):
+        mock_client.return_value.models.generate_content.return_value.text = (
+            '{"activities":[{"topic_mapping_id":1,"activity_title":"Practice",'
+            '"activity_description":"Practice the topic.","questions":['
+            '{"question_type":"short_answer","question_text":"Explain it.",'
+            '"question_choices":null,"correct_answer":"An explanation.",'
+            '"max_score":1}]}]}'
+        )
+        provider = GoogleAIProvider(api_key="test-key", model_name="test-model")
+        params = GenerateParams(
+            prompt="Generate an activity.",
+            max_tokens=256,
+            output_shape=GeneratedOptionalActivities,
+        )
+
+        provider.generate_text(params)
+
+        config = mock_client.return_value.models.generate_content.call_args.kwargs[
+            "config"
+        ]
+        schema = config.response_schema
+        self.assertIsInstance(schema, dict)
+        sdk_client = GoogleGenAIClient(api_key="unit-test-key")
+        process_schema(schema, sdk_client._api_client)
+        validated_schema = types.Schema.model_validate(schema)
+        self.assertIsInstance(validated_schema, types.Schema)
