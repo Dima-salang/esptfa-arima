@@ -32,6 +32,7 @@ import {
     getTestDraft,
     updateTestDraft,
     createAnalysisDocument,
+    generateRemedialActivities,
     getStudents,
     getSubjects,
     getQuarters,
@@ -437,22 +438,32 @@ export default function AssessmentEditorPage() {
             const result = await createAnalysisDocument(draftId);
 
             setIsFinalizeDialogOpen(false);
-            if (result.remedial_activity_generation.status === "failed") {
-                toast.warning(
-                    "Report generated, but remedial activities could not be generated.",
-                    {
-                        description: `${result.remedial_activity_generation.detail} You can retry from the report's Remedial Activities page.`,
-                    },
-                );
-            } else if (result.remedial_activity_generation.status === "generated") {
-                toast.success(
-                    `Assessment finalized. Generated ${result.remedial_activity_generation.count} remedial activities for topics needing support.`,
-                );
-            } else {
-                toast.success(
-                    "Assessment finalized and analysis generated. No remedial activities were needed.",
-                );
-            }
+            toast.success("Assessment finalized and analysis generated.");
+            void generateRemedialActivities(result.analysis_document_id)
+                .then((generation) => {
+                    if (generation.status === "failed") {
+                        toast.warning(
+                            `Report generated, but remedial activities could not be generated. ${generation.detail} You can retry from the report's Remedial Activities page.`,
+                        );
+                    } else if (generation.status === "generated") {
+                        toast.success(
+                            `Generated ${generation.count} remedial activities for topics needing support.`,
+                        );
+                    } else {
+                        toast.info(
+                            "No remedial activities were needed for this report.",
+                        );
+                    }
+                })
+                .catch((generationError) => {
+                    console.error(
+                        "Remedial activity generation request failed:",
+                        generationError,
+                    );
+                    toast.warning(
+                        "Report generated, but remedial activity generation did not finish. You can retry from the report's Remedial Activities page.",
+                    );
+                });
             navigate("/dashboard");
         } catch (err) {
             console.error("Failed to finalize", err);

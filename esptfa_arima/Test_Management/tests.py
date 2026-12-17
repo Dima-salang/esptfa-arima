@@ -184,6 +184,9 @@ class OptionalActivityGenerationViewTests(APITestCase):
 class AutomaticRemedialActivityGenerationTests(APITestCase):
     def setUp(self):
         self.teacher_user = User.objects.create_user(username="teacher")
+        Teacher.objects.create(user_id=self.teacher_user)
+        self.api_client = APIClient()
+        self.api_client.force_authenticate(user=self.teacher_user)
         self.student_user = User.objects.create_user(username="student")
         self.student = Student.objects.create(
             lrn="123456789012",
@@ -280,6 +283,23 @@ class AutomaticRemedialActivityGenerationTests(APITestCase):
         self.assertEqual(result, [])
         generate_activities.assert_not_called()
 
+    @patch("Test_Management.views.generate_automatic_remedial_activities")
+    def test_remedial_generation_has_a_separate_endpoint(self, generate_activities):
+        generate_activities.return_value = {"status": "generated", "count": 1}
+
+        response = self.api_client.post(
+            reverse("optional-activity-generate-remedial"),
+            {"analysis_document_id": self.document.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"status": "generated", "count": 1},
+        )
+        generate_activities.assert_called_once_with(self.document)
+
 
 class AnalysisDocumentCreationActivityTests(APITestCase):
     def setUp(self):
@@ -311,31 +331,9 @@ class AnalysisDocumentCreationActivityTests(APITestCase):
     @patch("Test_Management.views.start_arima_model")
     @patch("Test_Management.views.create_analysis_document")
     @patch(
-        "Test_Management.views.generate_remedial_activities_for_support_topics"
+        "Test_Management.views.generate_automatic_remedial_activities"
     )
-    def test_report_creation_generates_remedial_activities(
-        self, generate_activities, create_document, start_arima
-    ):
-        create_document.return_value = self.document
-        generate_activities.return_value = [object(), object()]
-
-        response = self._create_report()
-
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(
-            response.json()["remedial_activity_generation"],
-            {"status": "generated", "count": 2},
-        )
-        generate_activities.assert_called_once_with(self.document)
-        start_arima.assert_called_once_with(self.document)
-
-    @patch("Test_Management.views.start_arima_model")
-    @patch("Test_Management.views.create_analysis_document")
-    @patch(
-        "Test_Management.views.generate_remedial_activities_for_support_topics",
-        side_effect=AIProviderError("provider unavailable"),
-    )
-    def test_report_creation_succeeds_when_activity_generation_fails(
+    def test_report_creation_does_not_generate_remedial_activities(
         self, generate_activities, create_document, start_arima
     ):
         create_document.return_value = self.document
@@ -343,14 +341,8 @@ class AnalysisDocumentCreationActivityTests(APITestCase):
         response = self._create_report()
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(
-            response.json()["remedial_activity_generation"],
-            {
-                "status": "failed",
-                "detail": "The AI provider could not generate remedial activities.",
-            },
-        )
-        generate_activities.assert_called_once_with(self.document)
+        self.assertNotIn("remedial_activity_generation", response.json())
+        generate_activities.assert_not_called()
         start_arima.assert_called_once_with(self.document)
 
 

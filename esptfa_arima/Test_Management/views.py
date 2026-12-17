@@ -55,6 +55,10 @@ class OptionalActivityGenerationRequestData(TypedDict):
     teacher_instructions: str | None
 
 
+class AutomaticRemedialActivityGenerationRequestSerializer(serializers.Serializer):
+    analysis_document_id = serializers.IntegerField(min_value=1)
+
+
 # enum for intervention
 class InterventionEnum(Enum):
     REMEDIAL = "Remedial"
@@ -191,15 +195,11 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
 
             # Start ARIMA process
             start_arima_model(document)
-            remedial_activity_generation = generate_automatic_remedial_activities(
-                document
-            )
 
             return Response(
                 {
                     "message": "Analysis document created successfully",
                     "analysis_document_id": document.analysis_document_id,
-                    "remedial_activity_generation": remedial_activity_generation,
                 },
                 status=status.HTTP_201_CREATED,
             )
@@ -993,6 +993,24 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             return Response(
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    @action(detail=False, methods=["post"], url_path="generate-remedial")
+    def generate_remedial(self, request):
+        request_serializer = AutomaticRemedialActivityGenerationRequestSerializer(
+            data=request.data
+        )
+        request_serializer.is_valid(raise_exception=True)
+        document_id = request_serializer.validated_data["analysis_document_id"]
+
+        documents = AnalysisDocument.objects.all()
+        if not request.user.is_superuser:
+            documents = documents.filter(teacher=request.user)
+        document = get_object_or_404(documents, pk=document_id)
+
+        return Response(
+            generate_automatic_remedial_activities(document),
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=["post"])
     def ai_generate(self, request):

@@ -64,7 +64,6 @@ export type RemedialActivityGenerationResult =
 
 export interface AnalysisDocumentCreationResult {
   analysis_document_id: number;
-  remedial_activity_generation: RemedialActivityGenerationResult;
 }
 
 export interface AnalysisGroup {
@@ -196,6 +195,15 @@ export const generateOptionalActivities = async (data: {
   return response.data.activities as Array<
     OptionalActivity & { questions: OptionalActivityQuestion[] }
   >;
+};
+
+export const generateRemedialActivities = async (
+  analysisDocumentId: number,
+): Promise<RemedialActivityGenerationResult> => {
+  const response = await api.post("/optional-activity/generate-remedial/", {
+    analysis_document_id: analysisDocumentId,
+  });
+  return response.data;
 };
 
 export const deleteOptionalActivity = async (id: number) => {
