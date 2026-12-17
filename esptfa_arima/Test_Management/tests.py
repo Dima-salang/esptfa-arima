@@ -90,7 +90,9 @@ class OptionalActivityGenerationViewTests(APITestCase):
                         GeneratedActivityQuestion(
                             question_type="short_answer",
                             question_text=f"Explain {mapping.topic.topic_name}.",
+                            question_choices=None,
                             correct_answer="A suitable explanation.",
+                            max_score=1.0,
                         )
                     ],
                 )

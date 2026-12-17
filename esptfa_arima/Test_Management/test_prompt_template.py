@@ -30,6 +30,16 @@ class PromptTemplateTests(SimpleTestCase):
         )
         self.prompt = prompt
 
+    def test_response_schema_has_no_gemini_unsupported_defaults(self):
+        schema = GeneratedOptionalActivities.model_json_schema()
+        question_definition = schema["$defs"]["GeneratedActivityQuestion"]
+        question_schema = question_definition["properties"]
+
+        self.assertNotIn("default", question_schema["question_choices"])
+        self.assertNotIn("default", question_schema["max_score"])
+        self.assertIn("question_choices", question_definition["required"])
+        self.assertIn("max_score", question_definition["required"])
+
     def test_render_includes_all_topics_and_bulk_requirements(self):
         rendered = self.prompt.render()
 
@@ -55,6 +65,7 @@ class PromptTemplateTests(SimpleTestCase):
             question_text="What is 1/2 as a decimal?",
             question_choices=["0.25", "0.5", "0.75"],
             correct_answer="0.5",
+            max_score=1.0,
         )
         self.assertEqual(valid_question.max_score, 1.0)
 
@@ -64,6 +75,7 @@ class PromptTemplateTests(SimpleTestCase):
                 question_text="Choose the answer.",
                 question_choices=["A", "B"],
                 correct_answer="C",
+                max_score=1.0,
             )
 
         with self.assertRaises(ValidationError):
@@ -72,20 +84,25 @@ class PromptTemplateTests(SimpleTestCase):
                 question_text="Choose the answer.",
                 question_choices=["A", "a"],
                 correct_answer="A",
+                max_score=1.0,
             )
 
     def test_true_false_requires_canonical_answer_and_no_choices(self):
         GeneratedActivityQuestion(
             question_type="true_false",
             question_text="A half is equal to two quarters.",
+            question_choices=None,
             correct_answer="True",
+            max_score=1.0,
         )
 
         with self.assertRaises(ValidationError):
             GeneratedActivityQuestion(
                 question_type="true_false",
                 question_text="A half is equal to two quarters.",
+                question_choices=None,
                 correct_answer="Yes",
+                max_score=1.0,
             )
 
     def test_bulk_result_requires_one_activity_per_topic_and_orders_by_input(self):
@@ -98,7 +115,9 @@ class PromptTemplateTests(SimpleTestCase):
                     {
                         "question_type": "short_answer",
                         "question_text": "Give one example.",
+                        "question_choices": None,
                         "correct_answer": "A valid example.",
+                        "max_score": 1.0,
                     }
                 ],
             )

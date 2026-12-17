@@ -78,9 +78,10 @@ class PromptTemplate(BaseModel):
             "short_answer. Multiple-choice questions must have 2 to 5 distinct "
             "choices and a correct_answer that exactly matches one choice. "
             "True/false questions must use correct_answer 'True' or 'False' and "
-            "have no question_choices. Short-answer questions must provide an "
-            "expected answer in correct_answer and have no question_choices. "
-            "Use a positive max_score. Do not include database IDs other than "
+            "set question_choices to null. Short-answer questions must provide "
+            "an expected answer in correct_answer and set question_choices to "
+            "null. Each question must include a positive max_score. Do not "
+            "include database IDs other than "
             "the supplied topic_mapping_id, timestamps, student responses, or "
             "attempt records."
         )
@@ -129,13 +130,12 @@ class GeneratedActivityQuestion(BaseModel):
     question_type: QuestionType
     question_text: str = Field(min_length=1)
     question_choices: list[str] | None = Field(
-        default=None,
         min_length=2,
         max_length=5,
         description="Distinct answer choices for multiple-choice questions only.",
     )
     correct_answer: str = Field(min_length=1)
-    max_score: float = Field(default=1.0, gt=0)
+    max_score: float = Field(gt=0)
 
     @model_validator(mode="after")
     def validate_answer_shape(self) -> GeneratedActivityQuestion:
