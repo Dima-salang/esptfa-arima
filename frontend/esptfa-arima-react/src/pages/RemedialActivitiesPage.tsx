@@ -1,119 +1,186 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
+  AlertCircle,
   ArrowLeft,
   BookOpenCheck,
-  Check,
   ClipboardList,
-  Loader2,
-  Pencil,
+  ListChecks,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
+import ActivityDetailPanel, {
+  type ActivityWorkspaceTab,
+} from "@/components/activities/ActivityDetailPanel";
+import ActivityDetailsDialog from "@/components/activities/ActivityDetailsDialog";
+import ActivityMasterList from "@/components/activities/ActivityMasterList";
+import ConfirmDialog from "@/components/activities/ConfirmDialog";
+import GenerateActivitiesDialog, {
+  type ActivityTopic,
+  type GenerateActivitiesInput,
+} from "@/components/activities/GenerateActivitiesDialog";
+import QuestionEditorDialog from "@/components/activities/QuestionEditorDialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Card, CardContent } from "@/components/ui/card";
 import {
+  MAX_ATTEMPT_LIMIT,
+  MAX_QUESTIONS_PER_TOPIC,
+  MIN_ATTEMPT_LIMIT,
+  MIN_QUESTIONS_PER_TOPIC,
+  clampInteger,
+  getActivityMaxScore,
+  sortAttemptsNewestFirst,
+  sortQuestionsByPosition,
+} from "@/lib/activity-utils";
+import { getApiErrorMessage } from "@/lib/api-errors";
+import {
+  createOptionalActivityQuestion,
   deleteOptionalActivity,
+  deleteOptionalActivityQuestion,
   generateOptionalActivities,
   getAnalysisFullDetails,
-  getOptionalActivities,
+  getOptionalActivitiesWithQuestions,
   getOptionalActivityAttempts,
-  getOptionalActivityQuestions,
   getStudents,
+  updateOptionalActivity,
   updateOptionalActivityQuestion,
-  type OptionalActivity,
   type OptionalActivityAttempt,
+  type OptionalActivityDetailsInput,
   type OptionalActivityQuestion,
+  type OptionalActivityQuestionInput,
+  type OptionalActivityWithQuestions,
   type Student,
 } from "@/lib/api-teacher";
-
-interface ActivityTopic {
-  mapping_id: number;
-  topic_name: string;
-  max_score: number;
-  test_number: string;
-}
 
 interface ActivityDocument {
   analysis_document_id: number;
   analysis_doc_title: string;
-  section_id: number | { section_id: number; section_name: string };
+  section_id: number | { section_id: number; section_name?: string };
 }
 
-interface ActivityWithQuestions extends OptionalActivity {
-  questions: OptionalActivityQuestion[];
+const truncateText = (text: string, maxLength: number) =>
+  text.length > maxLength ? `${text.slice(0, maxLength).trimEnd()}…` : text;
+
+const getSectionId = (document: ActivityDocument) =>
+  typeof document.section_id === "number"
+    ? document.section_id
+    : document.section_id?.section_id;
+
+const withSortedQuestions = (
+  activity: OptionalActivityWithQuestions,
+): OptionalActivityWithQuestions => ({
+  ...activity,
+  questions: sortQuestionsByPosition(activity.questions ?? []),
+});
+
+function TeacherWorkspaceSkeleton() {
+  return (
+    <div
+      className="mx-auto max-w-6xl space-y-7"
+      aria-busy="true"
+      aria-label="Loading activity workspace"
+    >
+      <div className="space-y-4">
+        <div className="h-5 w-32 animate-pulse rounded-lg bg-muted" />
+        <div className="h-6 w-44 animate-pulse rounded-full bg-muted" />
+        <div className="h-11 w-96 max-w-full animate-pulse rounded-2xl bg-muted" />
+        <div className="h-4 w-2/3 max-w-xl animate-pulse rounded-full bg-muted" />
+      </div>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[0, 1, 2, 3].map((item) => (
+          <div
+            key={item}
+            className="h-28 animate-pulse rounded-2xl border border-border/70 bg-card shadow-premium-sm"
+          />
+        ))}
+      </div>
+      <div className="grid gap-6 lg:grid-cols-[300px_minmax(0,1fr)]">
+        <div className="h-80 animate-pulse rounded-3xl border border-border/70 bg-card shadow-premium-sm" />
+        <div className="h-[32rem] animate-pulse rounded-[2rem] border border-border/70 bg-card shadow-premium-sm" />
+      </div>
+    </div>
+  );
 }
-
-interface QuestionForm {
-  question_text: string;
-  question_choices: string;
-  correct_answer: string;
-}
-
-const getTopicId = (activity: OptionalActivity) => activity.topic;
-
-const getStudentName = (student: Student) =>
-  `${student.first_name} ${student.middle_name ? `${student.middle_name} ` : ""}${student.last_name}`.trim();
 
 export default function RemedialActivitiesPage() {
   const { docId } = useParams<{ docId: string }>();
   const [document, setDocument] = useState<ActivityDocument | null>(null);
   const [topics, setTopics] = useState<ActivityTopic[]>([]);
-  const [activities, setActivities] = useState<ActivityWithQuestions[]>([]);
+  const [activities, setActivities] = useState<OptionalActivityWithQuestions[]>(
+    [],
+  );
   const [students, setStudents] = useState<Student[]>([]);
   const [attempts, setAttempts] = useState<OptionalActivityAttempt[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [selectedTopicIds, setSelectedTopicIds] = useState<number[]>([]);
-  const [questionCount, setQuestionCount] = useState(5);
-  const [attemptLimit, setAttemptLimit] = useState(1);
-  const [instructions, setInstructions] = useState("");
-  const [editingQuestion, setEditingQuestion] = useState<OptionalActivityQuestion | null>(null);
-  const [questionForm, setQuestionForm] = useState<QuestionForm>({
-    question_text: "",
-    question_choices: "",
-    correct_answer: "",
-  });
-  const [savingQuestion, setSavingQuestion] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [selectedActivityId, setSelectedActivityId] = useState<number | null>(
+    null,
+  );
+  const [tab, setTab] = useState<ActivityWorkspaceTab>("questions");
+
+  const [generateOpen, setGenerateOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [questionEditorOpen, setQuestionEditorOpen] = useState(false);
+  const [editingQuestion, setEditingQuestion] =
+    useState<OptionalActivityQuestion | null>(null);
+  const [deleteActivityTarget, setDeleteActivityTarget] =
+    useState<OptionalActivityWithQuestions | null>(null);
+  const [regenerateTarget, setRegenerateTarget] =
+    useState<OptionalActivityWithQuestions | null>(null);
+  const [deleteQuestionTarget, setDeleteQuestionTarget] =
+    useState<OptionalActivityQuestion | null>(null);
 
   const loadPage = useCallback(async () => {
-    if (!docId) return;
+    if (!docId) {
+      setLoadError(true);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setLoadError(false);
     try {
       const details = await getAnalysisFullDetails(docId);
+      if (!details?.document) {
+        throw new Error("Report details were not included in the response.");
+      }
       const loadedDocument = details.document as ActivityDocument;
       const loadedTopics = (details.topics || []) as ActivityTopic[];
-      setDocument(loadedDocument);
-      setTopics(loadedTopics);
+      const sectionId = getSectionId(loadedDocument);
 
-      const sectionId =
-        typeof loadedDocument.section_id === "number"
-          ? loadedDocument.section_id
-          : loadedDocument.section_id?.section_id;
       const [activityList, attemptList, studentList] = await Promise.all([
-        getOptionalActivities({ analysis_document_id: Number(docId), activity_type: "remedial" }),
-        getOptionalActivityAttempts({ analysis_document_id: Number(docId) }),
+        getOptionalActivitiesWithQuestions({
+          analysis_document_id: Number(docId),
+          activity_type: "remedial",
+        }),
+        getOptionalActivityAttempts({
+          analysis_document_id: Number(docId),
+        }),
         sectionId ? getStudents(String(sectionId)) : Promise.resolve([]),
       ]);
-      const withQuestions = await Promise.all(
-        activityList.map(async (activity) => ({
-          ...activity,
-          questions: await getOptionalActivityQuestions(activity.optional_activity_id),
-        })),
-      );
-      setActivities(withQuestions);
+
+      const sortedActivities = activityList.map(withSortedQuestions);
+      setDocument(loadedDocument);
+      setTopics(loadedTopics);
+      setActivities(sortedActivities);
       setAttempts(attemptList);
       setStudents(studentList);
+      setSelectedActivityId((current) => {
+        if (
+          current !== null &&
+          sortedActivities.some(
+            (activity) => activity.optional_activity_id === current,
+          )
+        ) {
+          return current;
+        }
+        return sortedActivities[0]?.optional_activity_id ?? null;
+      });
     } catch (error) {
       console.error("Failed to load remedial activities:", error);
       setLoadError(true);
@@ -127,393 +194,742 @@ export default function RemedialActivitiesPage() {
     void loadPage();
   }, [loadPage]);
 
+  const refreshWorkspace = useCallback(
+    async (preferredId?: number): Promise<boolean> => {
+      if (!docId) return false;
+      setRefreshing(true);
+      try {
+        const [activityList, attemptList] = await Promise.all([
+          getOptionalActivitiesWithQuestions({
+            analysis_document_id: Number(docId),
+            activity_type: "remedial",
+          }),
+          getOptionalActivityAttempts({
+            analysis_document_id: Number(docId),
+          }),
+        ]);
+        const sortedActivities = activityList.map(withSortedQuestions);
+        setActivities(sortedActivities);
+        setAttempts(attemptList);
+        setSelectedActivityId((current) => {
+          const candidate = preferredId ?? current;
+          if (
+            candidate !== null &&
+            sortedActivities.some(
+              (activity) => activity.optional_activity_id === candidate,
+            )
+          ) {
+            return candidate;
+          }
+          return sortedActivities[0]?.optional_activity_id ?? null;
+        });
+        return true;
+      } catch (error) {
+        console.error("Failed to refresh remedial activities:", error);
+        toast.error("Could not refresh the activity list.");
+        return false;
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [docId],
+  );
+
   const topicById = useMemo(
     () => new Map(topics.map((topic) => [topic.mapping_id, topic])),
     [topics],
   );
 
-  const toggleTopic = (topicId: number) => {
-    setSelectedTopicIds((current) =>
-      current.includes(topicId)
-        ? current.filter((id) => id !== topicId)
-        : [...current, topicId],
-    );
-  };
+  const topicNameById = useMemo(
+    () =>
+      new Map(
+        topics.map((topic) => [topic.mapping_id, topic.topic_name] as const),
+      ),
+    [topics],
+  );
 
-  const generateForTopics = async (topicMappingIds: number[]) => {
-    if (!docId || topicMappingIds.length === 0) return [];
-    return generateOptionalActivities({
-      analysis_document_id: Number(docId),
-      topic_mapping_ids: topicMappingIds,
-      activity_type: "remedial",
-      question_count_per_topic: questionCount,
-      attempt_limit: attemptLimit,
-      teacher_instructions: instructions.trim() || undefined,
-    });
-  };
-
-  const handleGenerate = async () => {
-    if (selectedTopicIds.length === 0) {
-      toast.error("Choose at least one topic to generate activities.");
-      return;
+  const activityCountByTopic = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const activity of activities) {
+      counts.set(activity.topic, (counts.get(activity.topic) ?? 0) + 1);
     }
-    setGenerating(true);
+    return counts;
+  }, [activities]);
+
+  const attemptsByActivity = useMemo(() => {
+    const grouped = new Map<number, OptionalActivityAttempt[]>();
+    for (const attempt of attempts) {
+      const current = grouped.get(attempt.optional_activity) ?? [];
+      current.push(attempt);
+      grouped.set(attempt.optional_activity, current);
+    }
+    for (const [activityId, activityAttempts] of grouped) {
+      grouped.set(activityId, sortAttemptsNewestFirst(activityAttempts));
+    }
+    return grouped;
+  }, [attempts]);
+
+  const selectedActivity = useMemo(
+    () =>
+      activities.find(
+        (activity) => activity.optional_activity_id === selectedActivityId,
+      ) ?? null,
+    [activities, selectedActivityId],
+  );
+
+  const selectedAttempts = useMemo(
+    () =>
+      selectedActivity
+        ? (attemptsByActivity.get(selectedActivity.optional_activity_id) ?? [])
+        : [],
+    [attemptsByActivity, selectedActivity],
+  );
+
+  const selectedAttemptsByStudent = useMemo(() => {
+    const grouped = new Map<string, OptionalActivityAttempt[]>();
+    for (const attempt of selectedAttempts) {
+      const current = grouped.get(attempt.student);
+      if (current) current.push(attempt);
+      else grouped.set(attempt.student, [attempt]);
+    }
+    return grouped;
+  }, [selectedAttempts]);
+
+  const totalQuestions = useMemo(
+    () =>
+      activities.reduce(
+        (total, activity) => total + activity.questions.length,
+        0,
+      ),
+    [activities],
+  );
+  const completedAttemptCount = useMemo(
+    () => attempts.filter((attempt) => attempt.score !== null).length,
+    [attempts],
+  );
+  const selectedMaxScore = selectedActivity
+    ? getActivityMaxScore(selectedActivity.questions)
+    : 0;
+
+  const handleGenerate = async (
+    input: GenerateActivitiesInput,
+  ): Promise<string | null> => {
+    if (!docId) return "This report is no longer available.";
     try {
-      const created = await generateForTopics(selectedTopicIds);
-      toast.success(`Generated ${created.length} remedial ${created.length === 1 ? "activity" : "activities"}. Review each before sharing.`);
-      setSelectedTopicIds([]);
-      await loadPage();
+      const created = await generateOptionalActivities({
+        analysis_document_id: Number(docId),
+        topic_mapping_ids: input.topicMappingIds,
+        activity_type: "remedial",
+        question_count_per_topic: input.questionCount,
+        attempt_limit: input.attemptLimit,
+        teacher_instructions: input.instructions || undefined,
+      });
+      if (!created.length) {
+        return "The generation service returned no activities. Please try again.";
+      }
+      const sortedCreated = created.map(withSortedQuestions);
+      setActivities((current) => [...sortedCreated, ...current]);
+      setSelectedActivityId(sortedCreated[0].optional_activity_id);
+      setTab("questions");
+      toast.success(
+        `Generated ${sortedCreated.length} remedial ${sortedCreated.length === 1 ? "activity" : "activities"}. Review ${sortedCreated.length === 1 ? "it" : "them"} before sharing.`,
+      );
+      return null;
     } catch (error) {
       console.error("Failed to generate remedial activities:", error);
-      const detail = (error as { response?: { data?: { detail?: string } } }).response?.data?.detail;
-      toast.error(detail || "Activity generation failed. Please try again.");
-    } finally {
-      setGenerating(false);
+      return getApiErrorMessage(
+        error,
+        "Activity generation failed. Please try again.",
+      );
     }
   };
 
-  const handleRegenerate = async (activity: ActivityWithQuestions) => {
-    const hasAttempts = attempts.some(
-      (attempt) => attempt.optional_activity === activity.optional_activity_id,
-    );
-    if (hasAttempts) {
-      toast.error("Activities with learner attempts cannot be regenerated, so progress is preserved.");
-      return;
-    }
-
-    setGenerating(true);
+  const handleSaveDetails = async (
+    activityId: number,
+    input: OptionalActivityDetailsInput,
+  ): Promise<string | null> => {
     try {
-      const created = await generateForTopics([getTopicId(activity)]);
-      if (created.length === 0) {
-        throw new Error("The generation service returned no activities.");
+      const saved = await updateOptionalActivity(activityId, input);
+      setActivities((current) =>
+        current.map((activity) =>
+          activity.optional_activity_id === activityId
+            ? {
+                ...activity,
+                ...saved,
+                questions: activity.questions,
+              }
+            : activity,
+        ),
+      );
+      toast.success("Activity details updated.");
+      return null;
+    } catch (error) {
+      console.error("Failed to save activity details:", error);
+      return getApiErrorMessage(
+        error,
+        "Could not save activity details. Please try again.",
+      );
+    }
+  };
+
+  const handleQuestionSave = async (
+    questionId: number | null,
+    input: OptionalActivityQuestionInput,
+  ): Promise<string | null> => {
+    const activity = selectedActivity;
+    if (!activity) return "Select an activity before saving a question.";
+
+    try {
+      if (questionId === null) {
+        const created = await createOptionalActivityQuestion({
+          ...input,
+          optional_activity: activity.optional_activity_id,
+        });
+        setActivities((current) =>
+          current.map((item) =>
+            item.optional_activity_id === activity.optional_activity_id
+              ? {
+                  ...item,
+                  questions: sortQuestionsByPosition([
+                    ...item.questions,
+                    created,
+                  ]),
+                }
+              : item,
+          ),
+        );
+        toast.success("Question added.");
+      } else {
+        const updated = await updateOptionalActivityQuestion(
+          questionId,
+          input,
+        );
+        setActivities((current) =>
+          current.map((item) =>
+            item.optional_activity_id === activity.optional_activity_id
+              ? {
+                  ...item,
+                  questions: sortQuestionsByPosition(
+                    item.questions.map((question) =>
+                      question.question_id === questionId
+                        ? updated
+                        : question,
+                    ),
+                  ),
+                }
+              : item,
+          ),
+        );
+        toast.success("Question updated.");
       }
-      await deleteOptionalActivity(activity.optional_activity_id);
-      toast.success("Activity regenerated. Review the new questions before assigning it.");
-      await loadPage();
-    } catch (error) {
-      console.error("Failed to regenerate activity:", error);
-      toast.error("Could not finish regeneration. Refresh the activity list and review its current state.");
-      await loadPage();
-    } finally {
-      setGenerating(false);
-    }
-  };
-
-  const handleDelete = async (activity: ActivityWithQuestions) => {
-    if (!globalThis.confirm(`Delete "${activity.activity_title}" and its attempts?`)) return;
-    try {
-      await deleteOptionalActivity(activity.optional_activity_id);
-      toast.success("Activity deleted.");
-      await loadPage();
-    } catch (error) {
-      console.error("Failed to delete activity:", error);
-      toast.error("Could not delete the activity.");
-    }
-  };
-
-  const openQuestionEditor = (question: OptionalActivityQuestion) => {
-    setEditingQuestion(question);
-    setQuestionForm({
-      question_text: question.question_text,
-      question_choices: (question.question_choices || []).join("\n"),
-      correct_answer: question.correct_answer || "",
-    });
-  };
-
-  const handleQuestionSave = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!editingQuestion) return;
-    setSavingQuestion(true);
-    try {
-      await updateOptionalActivityQuestion(editingQuestion.question_id, {
-        question_text: questionForm.question_text.trim(),
-        question_choices:
-          editingQuestion.question_type === "multiple_choice"
-            ? questionForm.question_choices.split("\n").map((choice) => choice.trim()).filter(Boolean)
-            : null,
-        correct_answer: questionForm.correct_answer.trim(),
-      });
-      toast.success("Question saved.");
-      setEditingQuestion(null);
-      await loadPage();
+      return null;
     } catch (error) {
       console.error("Failed to save activity question:", error);
-      toast.error("Could not save this question.");
-    } finally {
-      setSavingQuestion(false);
+      return getApiErrorMessage(
+        error,
+        "Could not save this question. Please try again.",
+      );
     }
   };
 
-  const getActivityProgress = (activity: ActivityWithQuestions, student: Student) => {
-    const studentAttempts = attempts
-      .filter(
+  const handleDeleteQuestion = async (): Promise<boolean> => {
+    const target = deleteQuestionTarget;
+    const activity = selectedActivity;
+    if (!target || !activity) return true;
+
+    try {
+      await deleteOptionalActivityQuestion(target.question_id);
+      setActivities((current) =>
+        current.map((item) =>
+          item.optional_activity_id === activity.optional_activity_id
+            ? {
+                ...item,
+                questions: item.questions.filter(
+                  (question) => question.question_id !== target.question_id,
+                ),
+              }
+            : item,
+        ),
+      );
+      toast.success("Question deleted.");
+      return true;
+    } catch (error) {
+      console.error("Failed to delete activity question:", error);
+      toast.error(getApiErrorMessage(error, "Could not delete this question."));
+      return false;
+    }
+  };
+
+  const handleDeleteActivity = async (): Promise<boolean> => {
+    const target = deleteActivityTarget;
+    if (!target) return true;
+
+    try {
+      await deleteOptionalActivity(target.optional_activity_id);
+      const removedIndex = activities.findIndex(
+        (activity) =>
+          activity.optional_activity_id === target.optional_activity_id,
+      );
+      const remaining = activities.filter(
+        (activity) =>
+          activity.optional_activity_id !== target.optional_activity_id,
+      );
+      setActivities(remaining);
+      setAttempts((current) =>
+        current.filter(
+          (attempt) =>
+            attempt.optional_activity !== target.optional_activity_id,
+        ),
+      );
+      setSelectedActivityId((current) => {
+        if (current !== target.optional_activity_id) return current;
+        const nextIndex = Math.min(
+          Math.max(removedIndex, 0),
+          remaining.length - 1,
+        );
+        return remaining[nextIndex]?.optional_activity_id ?? null;
+      });
+      toast.success("Activity deleted.");
+      return true;
+    } catch (error) {
+      console.error("Failed to delete activity:", error);
+      toast.error(getApiErrorMessage(error, "Could not delete the activity."));
+      return false;
+    }
+  };
+
+  const regenerateActivity = async (
+    activity: OptionalActivityWithQuestions,
+  ): Promise<boolean> => {
+    if (!docId) return false;
+    if (
+      (attemptsByActivity.get(activity.optional_activity_id) ?? []).length > 0
+    ) {
+      toast.error(
+        "Activities with learner attempts cannot be regenerated, so progress is preserved.",
+      );
+      return false;
+    }
+
+    let created: OptionalActivityWithQuestions[];
+    try {
+      created = await generateOptionalActivities({
+        analysis_document_id: Number(docId),
+        topic_mapping_ids: [activity.topic],
+        activity_type: "remedial",
+        question_count_per_topic: clampInteger(
+          activity.questions.length || 5,
+          MIN_QUESTIONS_PER_TOPIC,
+          MAX_QUESTIONS_PER_TOPIC,
+        ),
+        attempt_limit: clampInteger(
+          activity.attempt_limit || 1,
+          MIN_ATTEMPT_LIMIT,
+          MAX_ATTEMPT_LIMIT,
+        ),
+      });
+    } catch (error) {
+      console.error("Failed to regenerate activity:", error);
+      toast.error(
+        getApiErrorMessage(
+          error,
+          "Could not regenerate this activity. Please try again.",
+        ),
+      );
+      return false;
+    }
+
+    if (!created.length) {
+      toast.error(
+        "The generation service returned no activities. Please try again.",
+      );
+      return false;
+    }
+
+    const sortedCreated = created.map(withSortedQuestions);
+    try {
+      await deleteOptionalActivity(activity.optional_activity_id);
+    } catch (deleteError) {
+      console.error(
+        "Failed to delete old activity after regeneration:",
+        deleteError,
+      );
+      await refreshWorkspace(sortedCreated[0].optional_activity_id);
+      toast.error(
+        "A new set was created, but the old activity could not be removed. Review the list before continuing.",
+      );
+      return false;
+    }
+
+    setActivities((current) => [
+      ...sortedCreated,
+      ...current.filter(
+        (item) => item.optional_activity_id !== activity.optional_activity_id,
+      ),
+    ]);
+    setAttempts((current) =>
+      current.filter(
         (attempt) =>
-          attempt.optional_activity === activity.optional_activity_id &&
-          attempt.student === student.lrn,
-      )
-      .sort((a, b) => new Date(b.attempt_date).getTime() - new Date(a.attempt_date).getTime());
-    const latestAttempt = studentAttempts[0];
-    return { count: studentAttempts.length, latestAttempt };
+          attempt.optional_activity !== activity.optional_activity_id,
+      ),
+    );
+    setSelectedActivityId(sortedCreated[0].optional_activity_id);
+    setTab("questions");
+    toast.success(
+      "Activity regenerated. Review the new questions before sharing.",
+    );
+    return true;
   };
 
   if (loading) {
-    return (
-      <div className="flex min-h-[55vh] items-center justify-center text-muted-foreground">
-        <Loader2 className="mr-3 h-5 w-5 animate-spin" /> Loading activities…
-      </div>
-    );
+    return <TeacherWorkspaceSkeleton />;
   }
 
   if (loadError) {
     return (
-      <div className="py-20 text-center">
-        <p className="font-bold">Remedial activities could not be loaded.</p>
-        <Button variant="outline" onClick={() => void loadPage()} className="mt-4">Try again</Button>
+      <div className="mx-auto flex min-h-[55vh] max-w-lg flex-col items-center justify-center text-center">
+        <div className="flex h-16 w-16 items-center justify-center rounded-3xl bg-destructive/10 text-destructive">
+          <AlertCircle className="h-7 w-7" />
+        </div>
+        <h1 className="mt-5 font-display text-3xl font-semibold tracking-tight">
+          Activities could not be loaded
+        </h1>
+        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+          Check your connection and try again. Existing learner attempts are
+          safe.
+        </p>
+        <Button
+          variant="outline"
+          onClick={() => void loadPage()}
+          className="mt-6 rounded-xl font-bold"
+        >
+          <RotateCcw className="h-4 w-4" />
+          Try again
+        </Button>
       </div>
     );
   }
 
   if (!document) {
     return (
-      <div className="py-20 text-center">
-        <p className="font-bold">Report not found.</p>
-        <Link to="/dashboard/analysis" className="mt-4 inline-block text-primary">Back to reports</Link>
+      <div className="mx-auto flex min-h-[55vh] max-w-lg flex-col items-center justify-center text-center">
+        <div className="flex h-16 w-16 items-center justify-center rounded-3xl bg-muted text-muted-foreground">
+          <BookOpenCheck className="h-7 w-7" />
+        </div>
+        <h1 className="mt-5 font-display text-3xl font-semibold tracking-tight">
+          Report not found
+        </h1>
+        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+          This report may have been removed or you may not have access to it.
+        </p>
+        <Button asChild variant="outline" className="mt-6 rounded-xl font-bold">
+          <Link to="/dashboard/analysis">Back to reports</Link>
+        </Button>
       </div>
     );
   }
 
+  const deleteActivityAttemptCount = deleteActivityTarget
+    ? (attemptsByActivity.get(deleteActivityTarget.optional_activity_id) ?? [])
+        .length
+    : 0;
+  const regenerateTopicName = regenerateTarget
+    ? topicNameById.get(regenerateTarget.topic) || "this topic"
+    : "this topic";
+
+  const summaryStats = [
+    {
+      label: "Practice sets",
+      value: activities.length,
+      hint: `${topics.length} ${topics.length === 1 ? "topic" : "topics"} mapped to this report`,
+      icon: BookOpenCheck,
+    },
+    {
+      label: "Questions",
+      value: totalQuestions,
+      hint: "Across all practice sets",
+      icon: ListChecks,
+    },
+    {
+      label: "Learner attempts",
+      value: attempts.length,
+      hint: `${completedAttemptCount} completed`,
+      icon: ClipboardList,
+    },
+    {
+      label: "Learners",
+      value: students.length,
+      hint: "In this report's section",
+      icon: Users,
+    },
+  ];
+
   return (
-    <div className="mx-auto max-w-6xl space-y-8">
-      <header className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
-        <div>
-          <Link to={`/dashboard/analysis/${docId}`} className="mb-4 inline-flex items-center gap-2 text-sm font-semibold text-muted-foreground hover:text-foreground">
-            <ArrowLeft className="h-4 w-4" /> Back to report
-          </Link>
-          <p className="mb-2 text-xs font-black uppercase tracking-[0.18em] text-primary">Teacher review workspace</p>
-          <h1 className="text-3xl font-black tracking-tight">{document.analysis_doc_title}</h1>
-          <p className="mt-2 text-muted-foreground">Generate topic-specific remedial practice, review its answer key, and track participation.</p>
+    <div className="mx-auto max-w-6xl space-y-7">
+      <header className="space-y-5">
+        <Link
+          to={`/dashboard/analysis/${docId}`}
+          className="inline-flex items-center gap-2 rounded-lg text-sm font-semibold text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to report
+        </Link>
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+          <div className="max-w-2xl">
+            <h1 className="mt-4 font-display text-4xl font-semibold leading-[1.05] tracking-[-0.02em] text-foreground sm:text-5xl">
+              {document.analysis_doc_title}
+            </h1>
+            <p className="mt-3 text-base leading-relaxed text-muted-foreground">
+              Generate topic-based remedial practice, refine every question,
+              and follow learner progress in one place.
+            </p>
+          </div>
+          <Button
+            type="button"
+            size="lg"
+            onClick={() => setGenerateOpen(true)}
+            className="self-start rounded-xl font-bold shadow-premium-sm lg:self-auto"
+          >
+            <Sparkles className="h-4 w-4" />
+            Generate activities
+          </Button>
         </div>
-        <Badge variant="outline" className="w-fit rounded-full px-3 py-1.5">
-          <Users className="mr-2 h-3.5 w-3.5" /> {students.length} learners
-        </Badge>
       </header>
 
-      <Card className="overflow-hidden rounded-3xl border-border/70 shadow-premium-sm">
-        <CardHeader className="border-b border-border/60 bg-primary/[0.03]">
-          <CardTitle className="flex items-center gap-2"><Sparkles className="h-5 w-5 text-primary" /> Generate remedial activities</CardTitle>
-          <CardDescription>Each selected topic gets its own activity. Generated questions are drafts until you have reviewed them.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-6 p-6">
-          <fieldset className="space-y-3">
-            <legend className="text-sm font-bold">Select topics</legend>
-            {topics.length === 0 ? (
-              <p className="rounded-xl border border-dashed p-5 text-sm text-muted-foreground">No topic mappings are available for this report.</p>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {topics.map((topic) => (
-                  <label key={topic.mapping_id} className="flex cursor-pointer items-start gap-3 rounded-xl border border-border p-4 transition-colors hover:bg-muted/40">
-                    <input
-                      type="checkbox"
-                      checked={selectedTopicIds.includes(topic.mapping_id)}
-                      onChange={() => toggleTopic(topic.mapping_id)}
-                      className="mt-1 h-4 w-4 accent-primary"
-                    />
-                    <span className="min-w-0">
-                      <span className="block font-semibold">{topic.topic_name}</span>
-                      <span className="text-xs text-muted-foreground">Test {topic.test_number} · {topic.max_score} points</span>
-                    </span>
-                  </label>
-                ))}
+      <section
+        aria-label="Activity workspace summary"
+        className="grid grid-cols-2 gap-3 lg:grid-cols-4"
+      >
+        {summaryStats.map((stat) => {
+          const Icon = stat.icon;
+          return (
+            <div
+              key={stat.label}
+              className="rounded-2xl border border-border/70 bg-card p-4 shadow-premium-sm sm:p-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
+                    {stat.label}
+                  </p>
+                  <p className="mt-1.5 font-display text-3xl font-semibold leading-none tabular-nums text-foreground">
+                    {stat.value}
+                  </p>
+                </div>
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/[0.07] text-primary">
+                  <Icon className="h-4 w-4" />
+                </span>
               </div>
-            )}
-          </fieldset>
-
-          <div className="grid gap-5 md:grid-cols-[180px_180px_1fr]">
-            <div className="space-y-2">
-              <Label htmlFor="question-count">Questions per topic</Label>
-              <Input id="question-count" type="number" min={5} max={10} value={questionCount} onChange={(event) => setQuestionCount(Math.min(10, Math.max(5, Number(event.target.value))))} />
-              <p className="text-xs text-muted-foreground">Choose 5–10 questions.</p>
+              <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+                {stat.hint}
+              </p>
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="attempt-limit">Attempt limit</Label>
-              <Input id="attempt-limit" type="number" min={1} max={10} value={attemptLimit} onChange={(event) => setAttemptLimit(Math.min(10, Math.max(1, Number(event.target.value))))} />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="teacher-instructions">Additional instructions <span className="font-normal text-muted-foreground">(optional)</span></Label>
-              <textarea
-                id="teacher-instructions"
-                value={instructions}
-                onChange={(event) => setInstructions(event.target.value)}
-                maxLength={1000}
-                rows={3}
-                placeholder="Add context or language preferences for the generated practice."
-                className="w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-            </div>
-          </div>
-          <div className="flex flex-col gap-3 border-t border-border/60 pt-5 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs text-muted-foreground">AI-generated content should be reviewed for accuracy before learners use it.</p>
-            <Button onClick={() => void handleGenerate()} disabled={generating || selectedTopicIds.length === 0} className="rounded-xl font-bold">
-              {generating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Sparkles className="mr-2 h-4 w-4" />}
-              Generate for {selectedTopicIds.length || "selected"} topic{selectedTopicIds.length === 1 ? "" : "s"}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      <section className="space-y-4">
-        <div className="flex items-end justify-between gap-4">
-          <div>
-            <h2 className="text-xl font-black">Review activities</h2>
-            <p className="mt-1 text-sm text-muted-foreground">Edit questions and answer keys, or regenerate an activity for its topic.</p>
-          </div>
-          <Badge variant="secondary">{activities.length} {activities.length === 1 ? "activity" : "activities"}</Badge>
-        </div>
-        {activities.length === 0 ? (
-          <Card className="rounded-3xl border-dashed">
-            <CardContent className="flex flex-col items-center px-6 py-14 text-center">
-              <BookOpenCheck className="mb-4 h-10 w-10 text-muted-foreground/50" />
-              <h3 className="font-bold">No remedial activities yet</h3>
-              <p className="mt-2 max-w-md text-sm text-muted-foreground">Choose a topic above to generate a practice set tailored to learners who need more support.</p>
-            </CardContent>
-          </Card>
-        ) : (
-          <div className="space-y-5">
-            {activities.map((activity) => {
-              const topic = topicById.get(activity.topic);
-              const activityAttempts = attempts.filter((attempt) => attempt.optional_activity === activity.optional_activity_id);
-              const possibleScore = activity.questions.reduce((total, question) => total + question.max_score, 0);
-              return (
-                <Card key={activity.optional_activity_id} className="overflow-hidden rounded-3xl border-border/70 shadow-premium-sm">
-                  <CardHeader className="gap-4 border-b border-border/60 bg-muted/10 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <CardTitle className="text-lg">{activity.activity_title}</CardTitle>
-                        <Badge variant="outline">{topic?.topic_name || "Topic"}</Badge>
-                      </div>
-                      <CardDescription>{activity.activity_description}</CardDescription>
-                      <p className="text-xs font-medium text-muted-foreground">{activity.questions.length} questions · {activityAttempts.length} attempts · {activity.attempt_limit} {activity.attempt_limit === 1 ? "attempt" : "attempts"} per learner</p>
-                      {activityAttempts.length > 0 && (
-                        <p className="text-xs text-muted-foreground">
-                          Regeneration is disabled after a learner starts so their progress is preserved.
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 gap-2">
-                      <Button variant="outline" size="sm" onClick={() => void handleRegenerate(activity)} disabled={generating || activityAttempts.length > 0} className="rounded-lg">
-                        <RefreshCw className="mr-2 h-3.5 w-3.5" /> Regenerate
-                      </Button>
-                      <Button variant="ghost" size="icon" aria-label={`Delete ${activity.activity_title}`} onClick={() => void handleDelete(activity)} className="text-destructive hover:text-destructive">
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-6 p-6">
-                    {activity.questions.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">This activity has no questions yet.</p>
-                    ) : (
-                      <ol className="space-y-3">
-                        {activity.questions.map((question, index) => (
-                          <li key={question.question_id} className="rounded-2xl border border-border/70 p-4">
-                            <div className="flex items-start justify-between gap-4">
-                              <div className="space-y-2">
-                                <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Question {index + 1} · {question.question_type.replaceAll("_", " ")}</p>
-                                <p className="font-medium">{question.question_text}</p>
-                                {question.question_choices?.length ? (
-                                  <ul className="flex flex-wrap gap-2">
-                                    {question.question_choices.map((choice) => (
-                                      <li key={choice} className="rounded-lg bg-muted px-2.5 py-1 text-xs">{choice}</li>
-                                    ))}
-                                  </ul>
-                                ) : null}
-                                <p className="text-sm text-emerald-700 dark:text-emerald-400"><span className="font-semibold">Answer key:</span> {question.correct_answer || "Not set"}</p>
-                              </div>
-                              <Button variant="ghost" size="icon" aria-label={`Edit question ${index + 1}`} onClick={() => openQuestionEditor(question)}>
-                                <Pencil className="h-4 w-4" />
-                              </Button>
-                            </div>
-                          </li>
-                        ))}
-                      </ol>
-                    )}
-
-                    <div className="border-t border-border/60 pt-5">
-                      <h3 className="mb-3 flex items-center gap-2 text-sm font-bold"><ClipboardList className="h-4 w-4 text-primary" /> Learner participation</h3>
-                      {students.length === 0 ? (
-                        <p className="text-sm text-muted-foreground">No learners are enrolled in this report’s section.</p>
-                      ) : (
-                        <div className="overflow-x-auto rounded-xl border border-border/70">
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead>Learner</TableHead>
-                                <TableHead>Activity status</TableHead>
-                                <TableHead className="text-right">Latest score</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {students.map((student) => {
-                                const progress = getActivityProgress(activity, student);
-                                const completed = progress.latestAttempt?.score !== null && progress.latestAttempt?.score !== undefined;
-                                const latestScore = progress.latestAttempt?.score;
-                                return (
-                                  <TableRow key={student.lrn}>
-                                    <TableCell className="font-medium">{getStudentName(student)}</TableCell>
-                                    <TableCell>
-                                      <Badge variant={completed ? "default" : "secondary"} className="font-semibold">
-                                        {completed ? <><Check className="mr-1 h-3 w-3" /> Completed</> : progress.count ? "In progress" : "Not started"}
-                                      </Badge>
-                                      {progress.count > 0 && <span className="ml-2 text-xs text-muted-foreground">{progress.count} attempt{progress.count === 1 ? "" : "s"}</span>}
-                                    </TableCell>
-                                    <TableCell className="text-right tabular-nums">
-                                      {latestScore !== null && latestScore !== undefined ? `${latestScore} / ${possibleScore}` : "—"}
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      )}
-                    </div>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        )}
+          );
+        })}
       </section>
 
-      <Dialog open={editingQuestion !== null} onOpenChange={(open) => !open && setEditingQuestion(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Edit question</DialogTitle>
-            <DialogDescription>Review the wording, options, and correct answer before learners begin.</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleQuestionSave} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="question-text">Question</Label>
-              <textarea id="question-text" required rows={3} value={questionForm.question_text} onChange={(event) => setQuestionForm({ ...questionForm, question_text: event.target.value })} className="w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+      {activities.length === 0 ? (
+        <Card className="overflow-hidden rounded-[2rem] border-dashed border-border/80 bg-card/70">
+          <CardContent className="relative flex flex-col items-center px-6 py-16 text-center sm:py-20">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-dot-grid opacity-25"
+            />
+            <div className="relative flex h-20 w-20 items-center justify-center rounded-3xl bg-primary/[0.08] text-primary">
+              <BookOpenCheck className="h-9 w-9" />
             </div>
-            {editingQuestion?.question_type === "multiple_choice" && (
-              <div className="space-y-2">
-                <Label htmlFor="question-choices">Answer choices (one per line)</Label>
-                <textarea id="question-choices" required rows={4} value={questionForm.question_choices} onChange={(event) => setQuestionForm({ ...questionForm, question_choices: event.target.value })} className="w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
-              </div>
+            <h2 className="relative mt-5 font-display text-3xl font-semibold tracking-tight text-foreground">
+              Build the first practice set
+            </h2>
+            <p className="relative mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
+              Pick the topics learners need to revisit and generate a focused
+              set for each one. Every question and answer key stays editable
+              before learners begin.
+            </p>
+            <Button
+              type="button"
+              onClick={() => setGenerateOpen(true)}
+              className="relative mt-6 rounded-xl font-bold"
+            >
+              <Sparkles className="h-4 w-4" />
+              Generate activities
+            </Button>
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid items-start gap-6 lg:grid-cols-[300px_minmax(0,1fr)]">
+          <aside aria-label="Practice sets">
+            <ActivityMasterList
+              activities={activities}
+              selectedActivityId={selectedActivityId}
+              topicNameById={topicNameById}
+              attemptsByActivity={attemptsByActivity}
+              refreshing={refreshing}
+              onSelect={setSelectedActivityId}
+              onRefresh={() =>
+                void refreshWorkspace(selectedActivityId ?? undefined)
+              }
+            />
+          </aside>
+
+          <div className="min-w-0">
+            {selectedActivity ? (
+              <ActivityDetailPanel
+                activity={selectedActivity}
+                topicName={topicById.get(selectedActivity.topic)?.topic_name || ""}
+                attemptsCount={selectedAttempts.length}
+                students={students}
+                attemptsByStudent={selectedAttemptsByStudent}
+                maxScore={selectedMaxScore}
+                activeTab={tab}
+                onTabChange={setTab}
+                onEditDetails={() => setDetailsOpen(true)}
+                onRegenerate={() => setRegenerateTarget(selectedActivity)}
+                onDeleteActivity={() => setDeleteActivityTarget(selectedActivity)}
+                onAddQuestion={() => {
+                  setEditingQuestion(null);
+                  setQuestionEditorOpen(true);
+                }}
+                onEditQuestion={(question) => {
+                  setEditingQuestion(question);
+                  setQuestionEditorOpen(true);
+                }}
+                onDeleteQuestion={setDeleteQuestionTarget}
+              />
+            ) : (
+              <Card className="rounded-[2rem] border-dashed border-border/80 bg-card/70">
+                <CardContent className="flex flex-col items-center px-6 py-16 text-center">
+                  <BookOpenCheck className="h-8 w-8 text-muted-foreground/60" />
+                  <h2 className="mt-3 font-display text-2xl font-semibold tracking-tight">
+                    Select a practice set
+                  </h2>
+                  <p className="mt-1.5 text-sm text-muted-foreground">
+                    Choose an activity from the list to review its questions and
+                    learner progress.
+                  </p>
+                </CardContent>
+              </Card>
             )}
-            <div className="space-y-2">
-              <Label htmlFor="question-answer">Correct answer</Label>
-              <Input id="question-answer" required value={questionForm.correct_answer} onChange={(event) => setQuestionForm({ ...questionForm, correct_answer: event.target.value })} />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="ghost" onClick={() => setEditingQuestion(null)} disabled={savingQuestion}>Cancel</Button>
-              <Button type="submit" disabled={savingQuestion}>
-                {savingQuestion && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save question
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+          </div>
+        </div>
+      )}
+
+      <GenerateActivitiesDialog
+        open={generateOpen}
+        onOpenChange={setGenerateOpen}
+        topics={topics}
+        activityCountByTopic={activityCountByTopic}
+        onGenerate={handleGenerate}
+      />
+
+      <ActivityDetailsDialog
+        open={detailsOpen && selectedActivity !== null}
+        onOpenChange={setDetailsOpen}
+        activity={selectedActivity}
+        attemptsUsed={selectedAttempts.length}
+        onSave={handleSaveDetails}
+      />
+
+      <QuestionEditorDialog
+        open={questionEditorOpen && selectedActivity !== null}
+        onOpenChange={setQuestionEditorOpen}
+        activityTitle={selectedActivity?.activity_title ?? "this activity"}
+        question={editingQuestion}
+        onSave={handleQuestionSave}
+      />
+
+      <ConfirmDialog
+        open={deleteQuestionTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteQuestionTarget(null);
+        }}
+        title="Delete this question?"
+        description={
+          <>
+            <span className="font-semibold text-foreground">
+              “
+              {deleteQuestionTarget
+                ? truncateText(deleteQuestionTarget.question_text, 90)
+                : "This question"}
+              ”
+            </span>{" "}
+            will be removed from the activity.
+            {selectedAttempts.length > 0
+              ? " Learner answers for it are also removed, and the activity's possible score changes. Recorded attempt totals stay as they are."
+              : " This cannot be undone."}
+          </>
+        }
+        confirmLabel="Delete question"
+        pendingLabel="Deleting…"
+        variant="destructive"
+        icon={<Trash2 className="h-5 w-5" />}
+        onConfirm={handleDeleteQuestion}
+      />
+
+      <ConfirmDialog
+        open={deleteActivityTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteActivityTarget(null);
+        }}
+        title="Delete this activity?"
+        description={
+          <>
+            This permanently deletes{" "}
+            <span className="font-semibold text-foreground">
+              “
+              {deleteActivityTarget
+                ? truncateText(deleteActivityTarget.activity_title, 70)
+                : "this activity"}
+              ”
+            </span>
+            , its {deleteActivityTarget?.questions.length ?? 0}{" "}
+            {deleteActivityTarget?.questions.length === 1
+              ? "question"
+              : "questions"}
+            , and {deleteActivityAttemptCount} learner{" "}
+            {deleteActivityAttemptCount === 1 ? "attempt" : "attempts"}. This
+            cannot be undone.
+          </>
+        }
+        confirmLabel="Delete activity"
+        pendingLabel="Deleting…"
+        variant="destructive"
+        icon={<Trash2 className="h-5 w-5" />}
+        onConfirm={handleDeleteActivity}
+      />
+
+      <ConfirmDialog
+        open={regenerateTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRegenerateTarget(null);
+        }}
+        title="Regenerate this activity?"
+        description={
+          <>
+            This replaces the questions in{" "}
+            <span className="font-semibold text-foreground">
+              “
+              {regenerateTarget
+                ? truncateText(regenerateTarget.activity_title, 70)
+                : "this activity"}
+              ”
+            </span>{" "}
+            with a fresh AI-generated set for{" "}
+            <span className="font-semibold text-foreground">
+              {regenerateTopicName}
+            </span>
+            . No learners have started this set yet, so replacing it is safe.
+            This cannot be undone.
+          </>
+        }
+        confirmLabel="Regenerate activity"
+        pendingLabel="Regenerating…"
+        icon={<RefreshCw className="h-5 w-5" />}
+        onConfirm={async () => {
+          if (!regenerateTarget) return true;
+          return regenerateActivity(regenerateTarget);
+        }}
+      />
     </div>
   );
 }
