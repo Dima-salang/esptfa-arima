@@ -128,6 +128,38 @@ export interface OptionalActivityQuestion {
   max_score: number;
 }
 
+export type OptionalActivityWithQuestions = OptionalActivity & {
+  questions: OptionalActivityQuestion[];
+};
+
+export interface OptionalActivityQuestionInput {
+  question_type: OptionalActivityQuestion["question_type"];
+  question_text: string;
+  question_choices: string[] | null;
+  correct_answer: string;
+  max_score: number;
+}
+
+export interface OptionalActivityQuestionCreateInput
+  extends OptionalActivityQuestionInput {
+  optional_activity: number;
+}
+
+export interface OptionalActivityDetailsInput {
+  activity_title: string;
+  activity_description: string;
+  attempt_limit: number;
+}
+
+export interface OptionalActivityGenerationInput {
+  analysis_document_id: number;
+  topic_mapping_ids: number[];
+  activity_type: "remedial" | "optional";
+  question_count_per_topic: number;
+  attempt_limit: number;
+  teacher_instructions?: string;
+}
+
 export interface OptionalActivityAttempt {
   attempt_id: number;
   optional_activity: number;
@@ -183,18 +215,20 @@ export const getOptionalActivities = async (
   return response.data.results || response.data;
 };
 
-export const generateOptionalActivities = async (data: {
-  analysis_document_id: number;
-  topic_mapping_ids: number[];
-  activity_type: "remedial" | "optional";
-  question_count_per_topic: number;
-  attempt_limit: number;
-  teacher_instructions?: string;
-}) => {
+export const getOptionalActivitiesWithQuestions = async (
+  filters?: Record<string, string | number>,
+): Promise<OptionalActivityWithQuestions[]> => {
+  const response = await api.get("/optional-activity/", {
+    params: { ...filters, include_questions: "true" },
+  });
+  return response.data.results || response.data;
+};
+
+export const generateOptionalActivities = async (
+  data: OptionalActivityGenerationInput,
+): Promise<OptionalActivityWithQuestions[]> => {
   const response = await api.post("/optional-activity/ai_generate/", data);
-  return response.data.activities as Array<
-    OptionalActivity & { questions: OptionalActivityQuestion[] }
-  >;
+  return response.data.activities as OptionalActivityWithQuestions[];
 };
 
 export const generateRemedialActivities = async (
@@ -210,6 +244,14 @@ export const deleteOptionalActivity = async (id: number) => {
   await api.delete(`/optional-activity/${id}/`);
 };
 
+export const updateOptionalActivity = async (
+  id: number,
+  data: Partial<OptionalActivityDetailsInput>,
+): Promise<OptionalActivity> => {
+  const response = await api.patch(`/optional-activity/${id}/`, data);
+  return response.data as OptionalActivity;
+};
+
 export const getOptionalActivityQuestions = async (
   activityId: number,
 ): Promise<OptionalActivityQuestion[]> => {
@@ -219,15 +261,28 @@ export const getOptionalActivityQuestions = async (
   return response.data.results || response.data;
 };
 
+export const createOptionalActivityQuestion = async (
+  data: OptionalActivityQuestionCreateInput,
+): Promise<OptionalActivityQuestion> => {
+  const response = await api.post("/optional-activity-question/", data);
+  return response.data as OptionalActivityQuestion;
+};
+
 export const updateOptionalActivityQuestion = async (
   questionId: number,
-  data: Partial<OptionalActivityQuestion>,
-) => {
+  data: Partial<OptionalActivityQuestionInput>,
+): Promise<OptionalActivityQuestion> => {
   const response = await api.patch(
     `/optional-activity-question/${questionId}/`,
     data,
   );
   return response.data as OptionalActivityQuestion;
+};
+
+export const deleteOptionalActivityQuestion = async (
+  questionId: number,
+): Promise<void> => {
+  await api.delete(`/optional-activity-question/${questionId}/`);
 };
 
 export const getOptionalActivityAttempts = async (
