@@ -388,6 +388,17 @@ class StudentRemedialActivityViewTests(APITestCase):
         self.api_client = APIClient()
         self.api_client.force_authenticate(user=self.student_user)
 
+    def test_student_activity_list_can_include_questions_without_answer_keys(self):
+        response = self.api_client.get(
+            reverse("optional-activity-list"),
+            {"include_questions": "true"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        activity = response.data["results"][0]
+        self.assertEqual(len(activity["questions"]), 1)
+        self.assertNotIn("correct_answer", activity["questions"][0])
+
     def test_student_can_read_activities_without_exposing_answer_keys(self):
         activity_response = self.api_client.get(reverse("optional-activity-list"))
         question_response = self.api_client.get(
@@ -437,5 +448,154 @@ class StudentRemedialActivityViewTests(APITestCase):
             format="json",
         )
         self.assertEqual(retry_response.status_code, 400)
+
+
+class OptionalActivityEditingTests(APITestCase):
+    def setUp(self):
+        self.teacher_user = User.objects.create_user(username="teacher")
+        Teacher.objects.create(user_id=self.teacher_user)
+        self.other_teacher_user = User.objects.create_user(username="other-teacher")
+        Teacher.objects.create(user_id=self.other_teacher_user)
+        self.section = Section.objects.create(section_name="Class 1")
+        self.document = AnalysisDocument.objects.create(
+            analysis_doc_title="Assessment",
+            teacher=self.teacher_user,
+            section=self.section,
+        )
+        self.topic = TestTopic.objects.create(topic_name="Fractions")
+        self.mapping = TestTopicMapping.objects.create(
+            analysis_document=self.document,
+            topic=self.topic,
+        )
+        self.activity = OptionalActivity.objects.create(
+            analysis_document=self.document,
+            topic=self.mapping,
+            activity_title="Fraction practice",
+            activity_description="Practice equivalent fractions.",
+            activity_type="remedial",
+            attempt_limit=1,
+        )
+        self.question = OptionalActivityQuestion.objects.create(
+            optional_activity=self.activity,
+            question_type="multiple_choice",
+            question_text="Which fraction is equivalent to 1/2?",
+            question_choices=["1/3", "2/4"],
+            correct_answer="2/4",
+            max_score=2,
+        )
+        self.api_client = APIClient()
+        self.api_client.force_authenticate(user=self.teacher_user)
+
+    def test_teacher_can_edit_activity_details(self):
+        response = self.api_client.patch(
+            reverse("optional-activity-detail", args=[self.activity.pk]),
+            {
+                "activity_title": "Equivalent fractions clinic",
+                "activity_description": "Updated practice description.",
+                "attempt_limit": 3,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.activity_title, "Equivalent fractions clinic")
+        self.assertEqual(
+            self.activity.activity_description, "Updated practice description."
+        )
+        self.assertEqual(self.activity.attempt_limit, 3)
+
+    def test_teacher_can_add_edit_and_delete_activity_questions(self):
+        create_response = self.api_client.post(
+            reverse("optional-activity-question-list"),
+            {
+                "optional_activity": self.activity.pk,
+                "question_type": "true_false",
+                "question_text": "1/2 is equal to 2/4.",
+                "correct_answer": "True",
+                "max_score": 1,
+            },
+            format="json",
+        )
+        self.assertEqual(create_response.status_code, 201)
+        created_question_id = create_response.data["question_id"]
+
+        update_response = self.api_client.patch(
+            reverse("optional-activity-question-detail", args=[created_question_id]),
+            {
+                "question_text": "One half is equal to two fourths.",
+                "correct_answer": "False",
+                "max_score": 1.5,
+            },
+            format="json",
+        )
+        self.assertEqual(update_response.status_code, 200)
+        self.assertEqual(update_response.data["correct_answer"], "False")
+
+        delete_response = self.api_client.delete(
+            reverse("optional-activity-question-detail", args=[created_question_id])
+        )
+        self.assertEqual(delete_response.status_code, 204)
+        self.assertFalse(
+            OptionalActivityQuestion.objects.filter(pk=created_question_id).exists()
+        )
+
+    def test_teacher_cannot_add_questions_to_another_teachers_activity(self):
+        other_document = AnalysisDocument.objects.create(
+            analysis_doc_title="Other assessment",
+            teacher=self.other_teacher_user,
+            section=self.section,
+        )
+        other_mapping = TestTopicMapping.objects.create(
+            analysis_document=other_document,
+            topic=self.topic,
+        )
+        other_activity = OptionalActivity.objects.create(
+            analysis_document=other_document,
+            topic=other_mapping,
+            activity_title="Other practice",
+            activity_description="Not owned by this teacher.",
+            activity_type="remedial",
+        )
+
+        response = self.api_client.post(
+            reverse("optional-activity-question-list"),
+            {
+                "optional_activity": other_activity.pk,
+                "question_type": "short_answer",
+                "question_text": "Explain fractions.",
+                "correct_answer": "A fraction represents equal parts.",
+                "max_score": 1,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(
+            OptionalActivityQuestion.objects.filter(
+                optional_activity=other_activity
+            ).exists()
+        )
+
+    def test_student_cannot_edit_activity_details(self):
+        student_user = User.objects.create_user(username="student")
+        Student.objects.create(
+            lrn="123456789013",
+            first_name="Ari",
+            last_name="Learner",
+            user_id=student_user,
+            section=self.section,
+        )
+        self.api_client.force_authenticate(user=student_user)
+
+        response = self.api_client.patch(
+            reverse("optional-activity-detail", args=[self.activity.pk]),
+            {"attempt_limit": 5},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.attempt_limit, 1)
 
 
