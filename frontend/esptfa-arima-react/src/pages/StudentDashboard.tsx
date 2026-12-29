@@ -52,7 +52,7 @@ export default function StudentDashboard() {
                             <h1 className="text-3xl font-black text-foreground">Hello, {user?.first_name}!</h1>
                             <span className="bg-primary/10 text-primary text-[10px] font-black uppercase px-2 py-1 rounded-md tracking-widest">Student Portal</span>
                         </div>
-                        <p className="text-muted-foreground font-medium h-5">Welcome back to your academic performance tracker.</p>
+                        <p className="text-muted-foreground font-medium h-5">Welcome back!</p>
                     </div>
                     {studentProfile && (
                         <div className="flex items-center gap-4 animate-in fade-in duration-500 delay-100">
@@ -132,28 +132,6 @@ export default function StudentDashboard() {
                             </div>
                         </CardContent>
                     </Card>
-
-                    <div className="space-y-6">
-                        <Card className="border-none shadow-premium-sm rounded-[2rem] overflow-hidden bg-gradient-to-br from-slate-900 to-slate-800">
-                            <CardHeader className="p-8">
-                                <GraduationCap className="h-8 w-8 text-indigo-400 mb-4" />
-                                <CardTitle className="text-xl font-black text-white">Performance Tracker</CardTitle>
-                                <CardDescription className="text-slate-400">Track your progress throughout the quarter</CardDescription>
-                            </CardHeader>
-                            <CardContent className="p-8 pt-0">
-                                <p className="text-xs leading-relaxed text-slate-300 font-medium">
-                                    Our ARIMA-powered analysis helps you understand your learning patterns and predict future outcomes. Use these reports to focus your study time effectively.
-                                </p>
-                                <Separator className="my-6 bg-white/10" />
-                                <div className="space-y-4">
-                                    <div className="flex items-center justify-between text-sm">
-                                        <span className="text-slate-400 font-bold uppercase text-[9px] tracking-widest">LRN Number</span>
-                                        <span className="font-black tracking-tighter text-white">{studentProfile?.lrn || "Not Assigned"}</span>
-                                    </div>
-                                </div>
-                            </CardContent>
-                        </Card>
-                    </div>
                 </div>
             </div>
     );

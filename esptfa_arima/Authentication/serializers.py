@@ -1,11 +1,15 @@
-from rest_framework import serializers
-from .models import Teacher, Student
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from rest_framework import serializers
+
+from .models import Student, Teacher
 
 
 class UserSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True)
+    password = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, trim_whitespace=False
+    )
     acc_type = serializers.CharField(required=False, allow_blank=True)
     lrn = serializers.CharField(
         write_only=True, required=False, allow_null=True, allow_blank=True
@@ -37,47 +41,50 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = ["is_active", "is_superuser"]
 
     def validate_password(self, value):
-        if not value:  # Optional password on update
+        if not value:
             return value
         try:
             validate_password(value)
-        except Exception as e:
-            raise serializers.ValidationError(
-                list(e.messages) if hasattr(e, "messages") else str(e)
-            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
         return value
+
+    def validate(self, attrs):
+        if self.instance is None and not attrs.get("password"):
+            raise serializers.ValidationError(
+                {"password": "This field is required."}
+            )
+        return attrs
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        if hasattr(instance, "teacher"):
-            ret["acc_type"] = "TEACHER"
-            # Import Section here to avoid circular dependencies
-            from Test_Management.models import Section
+        teacher = getattr(instance, "teacher", None)
+        student = getattr(instance, "student", None)
 
-            advising_section = Section.objects.filter(adviser=instance).first()
+        if teacher is not None:
+            ret["acc_type"] = "TEACHER"
+            advising_section = getattr(instance, "advising_section", None)
             if advising_section:
                 ret["advising_section"] = {
                     "id": advising_section.section_id,
                     "name": advising_section.section_name,
                 }
-        elif hasattr(instance, "student"):
+            ret["teacher_id"] = teacher.id
+        elif student is not None:
             ret["acc_type"] = "STUDENT"
-            if instance.student.section:
-                ret["section_details"] = {
-                    "id": instance.student.section.section_id,
-                    "name": instance.student.section.section_name,
+            section = student.section
+            ret["section_details"] = (
+                {
+                    "id": section.section_id,
+                    "name": section.section_name,
                 }
-            else:
-                ret["section_details"] = None
+                if section
+                else None
+            )
+            ret["student_lrn"] = student.lrn
+            ret["requires_password_change"] = student.requires_password_change
         else:
             ret["acc_type"] = "ADMIN" if instance.is_superuser else "USER"
-
-        # Add basic info about related profiles if they exist
-        if hasattr(instance, "teacher"):
-            ret["teacher_id"] = instance.teacher.id
-        if hasattr(instance, "student"):
-            ret["student_lrn"] = instance.student.lrn
-            ret["requires_password_change"] = instance.student.requires_password_change
 
         return ret
 
@@ -102,14 +109,9 @@ class AdminUserSerializer(UserSerializer):
         acc_type = validated_data.pop("acc_type", "ADMIN")
         lrn = validated_data.pop("lrn", None)
         section_id = validated_data.pop("section", None)
-
         is_active = validated_data.pop("is_active", True)
         is_superuser = validated_data.pop("is_superuser", False)
 
-        from django.core.exceptions import ValidationError as DjangoValidationError
-
-        # We use a modified version of register_user logic to allow immediate activation and superuser status
-        # but we can also just call register_user and then update the user object
         try:
             user = register_user(
                 username=username,
@@ -122,12 +124,11 @@ class AdminUserSerializer(UserSerializer):
                 lrn=lrn,
                 section_id=section_id,
             )
-        except DjangoValidationError as e:
+        except DjangoValidationError as exc:
             raise serializers.ValidationError(
-                e.message_dict if hasattr(e, "message_dict") else e.messages
-            )
+                exc.message_dict if hasattr(exc, "message_dict") else exc.messages
+            ) from exc
 
-        # Apply admin-specified flags
         user.is_active = is_active
         user.is_superuser = is_superuser
         if is_superuser:
@@ -137,9 +138,20 @@ class AdminUserSerializer(UserSerializer):
         return user
 
     def update(self, instance, validated_data):
+        # Non-model registration fields are only meaningful during account creation.
+        for field in ("acc_type", "middle_name", "lrn", "section"):
+            validated_data.pop(field, None)
+
         password = validated_data.pop("password", None)
         if password:
             instance.set_password(password)
+            student = getattr(instance, "student", None)
+            if student is not None:
+                student.initial_password = None
+                student.requires_password_change = False
+                student.save(
+                    update_fields=["initial_password", "requires_password_change"]
+                )
         return super().update(instance, validated_data)
 
 
@@ -177,7 +189,6 @@ class StudentSerializer(serializers.ModelSerializer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Import Section here to avoid circular dependencies
         from Test_Management.models import Section
 
         self.fields["section_id"] = serializers.PrimaryKeyRelatedField(
@@ -189,16 +200,13 @@ class StudentSerializer(serializers.ModelSerializer):
 
     def get_initial_password(self, obj):
         request = self.context.get("request")
-        if request and request.user and request.user.is_authenticated:
-            # Only the section adviser or an admin can see the initial password
-            if request.user.is_superuser or (
-                hasattr(obj.section, "adviser") and obj.section.adviser == request.user
-            ):
-                return obj.initial_password
+        if not (request and request.user and request.user.is_authenticated):
+            return None
+        if request.user.is_superuser or obj.section.adviser_id == request.user.pk:
+            return obj.initial_password
         return None
 
     def validate(self, attrs):
-        # validate the lrn to be only 12 chars long
         lrn = attrs.get("lrn")
         if lrn is not None and len(lrn) != 12:
             raise serializers.ValidationError(
