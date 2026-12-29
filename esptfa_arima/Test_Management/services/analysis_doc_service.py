@@ -1,212 +1,217 @@
-from Test_Management.models import TestDraft, IdempotencyKey, TestTopicMapping, TestTopic, AnalysisDocument, FormativeAssessmentScore
-from django.contrib.auth.models import User
-from Authentication.models import Student, Teacher
-from arima_model.arima_model import arima_driver
 import logging
-from typing import List, Dict
+import uuid
+from typing import Dict, List
+
+from django.contrib.auth.models import User
+from django.db import IntegrityError, transaction
+
+from Authentication.models import Student, Teacher
+from Test_Management.models import (
+    AnalysisDocument,
+    FormativeAssessmentScore,
+    IdempotencyKey,
+    TestDraft,
+    TestTopic,
+    TestTopicMapping,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_POST_TEST_MAX_SCORE = 60.0
+PASSING_PERCENTAGE = 0.70
+
 
 # DRAFT
+@transaction.atomic
 def get_or_create_draft(idempotency_key: str, user: User, **kwargs):
     try:
-        # Check if this idempotency key has been used by this user before
-        ik = IdempotencyKey.objects.filter(idempotency_key=idempotency_key, user=user).first()
+        key = uuid.UUID(str(idempotency_key))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Idempotency key must be a valid UUID.") from exc
 
-        if ik:
-            # Return the associated draft
-            return TestDraft.objects.filter(test_draft_id=ik.returned_draft_key).first()
+    existing_key = (
+        IdempotencyKey.objects.filter(idempotency_key=key, user=user)
+        .select_related("user")
+        .first()
+    )
+    if existing_key:
+        draft = TestDraft.objects.filter(
+            test_draft_id=existing_key.returned_draft_key
+        ).first()
+        if draft is not None:
+            return draft
 
-        # Create a new draft if not exists
-        # Extract fields from kwargs
-        title = kwargs.get('title', 'Untitled Test')
-        quarter = kwargs.get('quarter')
-        subject = kwargs.get('subject')
-        section_id = kwargs.get('section_id')
-        test_content = kwargs.get('test_content', {})
-        status = kwargs.get('status', 'draft')
-
-        draft = TestDraft.objects.create(
-            user_teacher=user,
-            title=title,
-            quarter=quarter,
-            subject=subject,
-            section_id=section_id,
-            test_content=test_content,
-            status=status
-        )
-        
-        # Record the idempotency key and link it to the draft
-        IdempotencyKey.objects.create(
-            idempotency_key=idempotency_key, 
-            user=user, 
-            returned_draft_key=draft.test_draft_id
-        )
-
-        return draft
-    except Exception as e:
-        logger.error(f"Error creating draft: {e}")
+    draft_kwargs = {
+        "title": kwargs.get("title") or "Untitled Test",
+        "quarter": kwargs.get("quarter"),
+        "subject": kwargs.get("subject"),
+        "section_id": kwargs.get("section_id"),
+        "test_content": kwargs.get("test_content", {}),
+        "status": kwargs.get("status", "draft"),
+    }
+    try:
+        with transaction.atomic():
+            draft = TestDraft.objects.create(user_teacher=user, **draft_kwargs)
+            IdempotencyKey.objects.create(
+                idempotency_key=key,
+                user=user,
+                returned_draft_key=draft.test_draft_id,
+            )
+    except IntegrityError:
+        existing_key = IdempotencyKey.objects.filter(
+            idempotency_key=key, user=user
+        ).first()
+        if existing_key:
+            return TestDraft.objects.filter(
+                test_draft_id=existing_key.returned_draft_key
+            ).first()
         raise
 
+    return draft
 
 
 # ANALYSIS DOCUMENT
+@transaction.atomic
 def create_analysis_document(draft: TestDraft):
-    try:
-        # determine if there is an associated teacher with the user
-        teacher = Teacher.objects.filter(user_id=draft.user_teacher).first()
-        if not teacher:
-            raise ValueError("User is not a teacher")
-
-        # Create the analysis document
-        document = AnalysisDocument.objects.create(
-            analysis_doc_title=draft.title,
-            quarter=draft.quarter,
-            subject=draft.subject,
-            teacher=draft.user_teacher,
-            section=draft.section_id,
-            status=False,
-            post_test_max_score=draft.test_content.get('post_test_max_score', DEFAULT_POST_TEST_MAX_SCORE)
-        )
-
-        # get the specific objs from the json from the test_content
-        topics = draft.test_content['topics']
-        scores = draft.test_content['scores']
-
-        
-        
-        # Process test topics and get the mappings
-        test_topic_mappings = create_topic_mappings(document, topics)
-
-        # Process formative assessment scores
-        process_formative_assessment_scores(document, scores, test_topic_mappings)
-        
-        return document
-    except Teacher.DoesNotExist:
-        logger.error("User is not a teacher")
+    if not Teacher.objects.filter(user_id=draft.user_teacher).exists():
+        logger.error("User %s is not a teacher", draft.user_teacher_id)
         raise ValueError("User is not a teacher")
-    except Exception as e:
-        logger.error(f"Error creating analysis document: {e}")
-        raise
 
+    content = draft.test_content
+    if not isinstance(content, dict):
+        raise ValueError("Draft content must be an object.")
+    topics = content.get("topics")
+    scores = content.get("scores")
+    if not isinstance(topics, list) or not topics:
+        raise ValueError("Draft must include at least one topic.")
+    if not isinstance(scores, dict):
+        raise ValueError("Draft must include student scores.")
 
+    post_test_max_score = content.get(
+        "post_test_max_score", DEFAULT_POST_TEST_MAX_SCORE
+    )
+    try:
+        post_test_max_score = float(post_test_max_score)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("post_test_max_score must be a number.") from exc
 
+    document = AnalysisDocument.objects.create(
+        analysis_doc_title=draft.title,
+        quarter=draft.quarter,
+        subject=draft.subject,
+        teacher=draft.user_teacher,
+        section=draft.section_id,
+        status=False,
+        post_test_max_score=post_test_max_score,
+    )
+
+    test_topic_mappings = create_topic_mappings(document, topics)
+    process_formative_assessment_scores(document, scores, test_topic_mappings)
+    return document
 
 
 # STARTING ARIMA MODEL
 def start_arima_model(document):
+    from arima_model.arima_model import arima_driver
+
     try:
         arima_driver(document)
-    except Exception as e:
-        logger.error(f"Error starting ARIMA model: {e}")
+    except Exception as exc:
+        logger.error("Error starting ARIMA model: %s", exc)
         raise
-        
-
-
 
 
 # FORMATIVE ASSESSMENT SCORES
-
-"""Creates the formative assessment scores and commits them to the db"""
 def process_formative_assessment_scores(document, scores, test_topic_mappings):
-    PASSING_PERCENTAGE = 0.70
-    try:
-        # Create a lookup for mappings by test_number for efficiency
-        mapping_lookup = {str(m.topic.test_number): m for m in test_topic_mappings}
-        
-        students = get_students_by_section(document.section.section_id)
-        scores_arr = []
+    """Create the formative assessment scores for an analysis document."""
+    mapping_lookup = {
+        str(mapping.topic.test_number): mapping for mapping in test_topic_mappings
+    }
+    students = get_students_by_section(document.section.section_id)
+    scores_arr = []
 
-        # Iterate through the nested dictionary: scores[student_lrn][topic_id]
-        for lrn, student_topics in scores.items():
-            student = students.get(lrn)
-            if not student:
-                logger.error(f"Student with LRN {lrn} not found in section.")
-                raise Student.DoesNotExist(f"Student with LRN {lrn} not found in section.")
+    for lrn, student_topics in scores.items():
+        student = students.get(str(lrn))
+        if not student:
+            logger.error("Student with LRN %s not found in section.", lrn)
+            raise Student.DoesNotExist(
+                f"Student with LRN {lrn} not found in section."
+            )
+        if not isinstance(student_topics, dict):
+            raise ValueError(f"Scores for student {lrn} must be an object.")
 
-            for topic_id, score_data in student_topics.items():
-                test_num = str(score_data.get('test_number'))
-
-                # get the topic mapping
-                topic_mapping = mapping_lookup.get(test_num)
-
-                # get the score
-                score_val = score_data.get('score')
-                score = float(score_val) if (score_val is not None and score_val != '') else 0.0
-                
-                max_score_val = score_data.get('max_score')
-                max_score = float(max_score_val) if (max_score_val is not None and max_score_val != '') else 0.0
-
-                # calculate passing threshold
-                passing_threshold = max_score * PASSING_PERCENTAGE if max_score > 0 else 0
-                
-                scores_arr.append(FormativeAssessmentScore(
+        for score_data in student_topics.values():
+            test_num = str(score_data.get("test_number"))
+            topic_mapping = mapping_lookup.get(test_num)
+            score = _to_float(score_data.get("score"), default=0.0)
+            max_score = _to_float(score_data.get("max_score"), default=0.0)
+            passing_threshold = max_score * PASSING_PERCENTAGE if max_score > 0 else 0
+            scores_arr.append(
+                FormativeAssessmentScore(
                     analysis_document=document,
                     student_id=student,
                     test_number=test_num,
                     score=score,
                     topic_mapping=topic_mapping,
-                    passing_threshold=passing_threshold
-                ))
+                    passing_threshold=passing_threshold,
+                )
+            )
 
-        if scores_arr:
-            FormativeAssessmentScore.objects.bulk_create(scores_arr)
-            
-    except Student.DoesNotExist as e:
-        logger.error(f"Error processing formative assessment scores: {e}")
-        raise
-    except Exception as e:
-        logger.error(f"Error processing formative assessment scores: {e}")
-        raise
+    if scores_arr:
+        FormativeAssessmentScore.objects.bulk_create(scores_arr)
 
 
+def _to_float(value, default=0.0):
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric score value: {value!r}") from exc
 
 
 # UTILS
 def get_students_by_section(section_id: int) -> Dict[str, Student]:
-    try:
-        students = Student.objects.filter(section_id=section_id)
-        return {student.lrn: student for student in students}
-    except Exception as e:
-        logger.error(f"Error getting students by section: {e}")
-        raise
-
+    students = Student.objects.filter(section_id=section_id)
+    return {str(student.lrn): student for student in students}
 
 
 # TEST TOPICS
 def create_topic_mappings(document, topics: List[dict]):
-    """Process the user-provided topic strings and create mappings. Returns the topic entries"""
-    try:
-        test_topics = create_topics(document, topics)
-        if test_topics is None:
-            raise ValueError("Failed to create topics")
-            
-        test_mappings = []
-        for topic in test_topics:
-            test_mappings.append(TestTopicMapping(
-                analysis_document=document,
-                topic=topic,
-            ))
-        return TestTopicMapping.objects.bulk_create(test_mappings)
-    except Exception as e:
-        logger.error(f"Error processing test topic mappings: {e}")
-        raise
+    """Process user-provided topics and create mappings for the document."""
+    test_topics = create_topics(document, topics)
+    if test_topics is None:
+        raise ValueError("Failed to create topics")
+
+    test_mappings = [
+        TestTopicMapping(analysis_document=document, topic=topic)
+        for topic in test_topics
+    ]
+    return TestTopicMapping.objects.bulk_create(test_mappings)
 
 
 def create_topics(document, topics: List[dict]):
-    try:
-        test_topics = []
-        for topic in topics:
-            test_topics.append(TestTopic(
-                topic_name=topic['name'],
+    test_topics = []
+    for topic in topics:
+        if not isinstance(topic, dict):
+            raise ValueError("Each topic must be an object.")
+        name = str(topic.get("name") or "").strip()
+        test_number = topic.get("test_number")
+        max_score = topic.get("max_score")
+        if not name:
+            raise ValueError("Each topic requires a name.")
+        if test_number is None or str(test_number).strip() == "":
+            raise ValueError(f"Topic '{name}' requires a test number.")
+        try:
+            max_score = float(max_score)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Topic '{name}' requires a numeric max_score.") from exc
+        test_topics.append(
+            TestTopic(
+                topic_name=name,
                 subject=document.subject,
-                max_score=topic['max_score'],
-                test_number=topic['test_number'],
-            ))
-        # save them to db and return the created objects with IDs
-        return TestTopic.objects.bulk_create(test_topics)
-    except Exception as e:
-        logger.error(f"Error processing test mappings: {e}")
-        raise
+                max_score=max_score,
+                test_number=str(test_number),
+            )
+        )
+    return TestTopic.objects.bulk_create(test_topics)

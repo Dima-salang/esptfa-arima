@@ -1,27 +1,42 @@
+import datetime
 import logging
+import os
+import shutil
+import sqlite3
+import tempfile
+from pathlib import Path
 
 from django.conf import settings
-from django.contrib import messages
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.shortcuts import redirect, render
+from django.db import connections, transaction
+from django.db.models import Q
+from django.http import FileResponse
+from django.shortcuts import get_object_or_404
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.viewsets import ModelViewSet
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from Test_Management.models import AnalysisDocument, Section, Subject
 from Test_Management.permissions.permissions import IsTeacher
 
-from .forms import UserRegisterForm
 from .models import Student, Teacher
 from .permissions import IsAdminUser
 from .serializers import (
@@ -30,17 +45,23 @@ from .serializers import (
     TeacherSerializer,
     UserSerializer,
 )
-from .services import (
-    process_csv_import,
-    process_manual_import,
-    register_user,
-)
+from .services import process_csv_import, process_manual_import, register_user
 
 logger = logging.getLogger(__name__)
 
+USER_RELATED_FIELDS = (
+    "teacher",
+    "student",
+    "student__section",
+    "advising_section",
+)
+
+
+def _users_with_profiles():
+    return User.objects.select_related(*USER_RELATED_FIELDS)
+
 
 class UserViewSet(viewsets.ModelViewSet):
-    queryset = User.objects.all().order_by("-date_joined")
     serializer_class = AdminUserSerializer
     permission_classes = [permissions.IsAuthenticated, IsAdminUser]
     filter_backends = [
@@ -53,7 +74,7 @@ class UserViewSet(viewsets.ModelViewSet):
     ordering_fields = ["username", "email", "date_joined", "last_login"]
 
     def get_queryset(self):
-        queryset = User.objects.all().order_by("-date_joined")
+        queryset = _users_with_profiles().order_by("-date_joined")
         acc_type = self.request.query_params.get("acc_type", None)
         if acc_type:
             acc_type_upper = acc_type.upper()
@@ -66,118 +87,95 @@ class UserViewSet(viewsets.ModelViewSet):
         return queryset
 
 
-def register(request):
-    if request.method == "POST":
-        form = UserRegisterForm(request.POST)
-        if form.is_valid():
-            user = form.save(commit=False)
-            user.is_active = False
-            user.save()  # Save the new user
-            messages.success(
-                request,
-                "Your account has been created successfully. Please wait for approval from the administrator.",
-            )
-            return redirect("home")
-        else:
-            messages.error(
-                request, "Invalid form submission, try checking all fields again."
-            )
-    else:
-        form = UserRegisterForm()
-
-    return render(request, "registration/register.html", {"form": form})
-
-
 @method_decorator(csrf_exempt, name="dispatch")
 class LoginViewSet(viewsets.ViewSet):
     permission_classes = [AllowAny]
-    authentication_classes = []  # Disable global authentication (like SessionAuthentication) for this endpoint
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
 
     def create(self, request):
         username = request.data.get("username")
         password = request.data.get("password")
 
-        logger.info(f"Login attempt for user: {username}")
+        logger.info("Login attempt for user: %s", username)
 
-        # Use Django's built-in authenticate with request context
         user = authenticate(request, username=username, password=password)
-
         if user is None:
-            # Check if the user exists but is inactive (Django's authenticate often returns None for inactive users)
+            # Distinguish a pending account from invalid credentials for UX.
             try:
                 temp_user = User.objects.get(username=username)
-                if temp_user.check_password(password):
-                    if not temp_user.is_active:
-                        logger.warning(
-                            f"Login failed: user {username} is pending approval."
-                        )
-                        return Response(
-                            {
-                                "detail": "Your account is pending administrator approval."
-                            },
-                            status=status.HTTP_403_FORBIDDEN,
-                        )
+                if temp_user.check_password(password) and not temp_user.is_active:
+                    logger.warning(
+                        "Login failed: user %s is pending approval.", username
+                    )
+                    return Response(
+                        {"detail": "Your account is pending administrator approval."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
             except User.DoesNotExist:
                 pass
 
-            logger.warning(f"Login failed: invalid credentials for user {username}")
+            logger.warning("Login failed: invalid credentials for user %s", username)
             return Response(
                 {"detail": "Invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED
             )
 
-        if user.is_active:
-            try:
-                refresh = RefreshToken.for_user(user)
-                from .serializers import UserSerializer
+        if not user.is_active:
+            logger.warning("Login failed: user %s account is disabled.", username)
+            return Response(
+                {"detail": "Your account is disabled."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
-                user_data = UserSerializer(user).data
-                logger.info(f"User {username} logged in successfully.")
-
-                response = Response({"user": user_data}, status=status.HTTP_200_OK)
-
-                # Set cookies
-                response.set_cookie(
-                    key=settings.SIMPLE_JWT["AUTH_COOKIE"],
-                    value=str(refresh.access_token),
-                    max_age=settings.SIMPLE_JWT[
-                        "ACCESS_TOKEN_LIFETIME"
-                    ].total_seconds(),
-                    secure=settings.SIMPLE_JWT["AUTH_COOKIE_SECURE"],
-                    httponly=settings.SIMPLE_JWT["AUTH_COOKIE_HTTP_ONLY"],
-                    samesite=settings.SIMPLE_JWT["AUTH_COOKIE_SAMESITE"],
-                    path="/",
-                )
-                response.set_cookie(
-                    key=settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"],
-                    value=str(refresh),
-                    max_age=settings.SIMPLE_JWT[
-                        "REFRESH_TOKEN_LIFETIME"
-                    ].total_seconds(),
-                    secure=settings.SIMPLE_JWT["AUTH_COOKIE_SECURE"],
-                    httponly=settings.SIMPLE_JWT["AUTH_COOKIE_HTTP_ONLY"],
-                    samesite=settings.SIMPLE_JWT["AUTH_COOKIE_SAMESITE"],
-                    path="/",
-                )
-                return response
-            except Exception as e:
-                logger.error(f"Token creation error for user {username}: {str(e)}")
-                return Response(
-                    {"detail": f"Token creation error: {str(e)}"},
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                )
-
-        logger.warning(f"Login failed: user {username} account is disabled.")
-        return Response(
-            {"detail": "Your account is disabled."}, status=status.HTTP_403_FORBIDDEN
-        )
+        try:
+            refresh = RefreshToken.for_user(user)
+            user_data = UserSerializer(user).data
+            response = Response({"user": user_data}, status=status.HTTP_200_OK)
+            response.set_cookie(
+                key=settings.SIMPLE_JWT["AUTH_COOKIE"],
+                value=str(refresh.access_token),
+                max_age=settings.SIMPLE_JWT["ACCESS_TOKEN_LIFETIME"].total_seconds(),
+                secure=settings.SIMPLE_JWT["AUTH_COOKIE_SECURE"],
+                httponly=settings.SIMPLE_JWT["AUTH_COOKIE_HTTP_ONLY"],
+                samesite=settings.SIMPLE_JWT["AUTH_COOKIE_SAMESITE"],
+                path="/",
+            )
+            response.set_cookie(
+                key=settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"],
+                value=str(refresh),
+                max_age=settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds(),
+                secure=settings.SIMPLE_JWT["AUTH_COOKIE_SECURE"],
+                httponly=settings.SIMPLE_JWT["AUTH_COOKIE_HTTP_ONLY"],
+                samesite=settings.SIMPLE_JWT["AUTH_COOKIE_SAMESITE"],
+                path="/",
+            )
+            logger.info("User %s logged in successfully.", username)
+            return response
+        except Exception:
+            logger.exception("Token creation error for user %s", username)
+            return Response(
+                {"detail": "Unable to complete sign in. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 @method_decorator(csrf_exempt, name="dispatch")
 class RegisterViewSet(ModelViewSet):
-    queryset = User.objects.all()
-    serializer_class = UserSerializer
+    """Public registration plus the authenticated ``me`` endpoint."""
 
-    # Removed class-level authentication_classes override to use global ones
+    serializer_class = UserSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        return _users_with_profiles().order_by("-date_joined")
+
+    def get_permissions(self):
+        if self.action == "create":
+            return [AllowAny()]
+        if self.action == "me":
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
     @action(
         detail=False, methods=["get"], permission_classes=[permissions.IsAuthenticated]
@@ -191,7 +189,6 @@ class RegisterViewSet(ModelViewSet):
         serializer.is_valid(raise_exception=True)
 
         try:
-            # register the user
             register_user(
                 serializer.validated_data.get("username"),
                 serializer.validated_data.get("password"),
@@ -203,13 +200,14 @@ class RegisterViewSet(ModelViewSet):
                 serializer.validated_data.get("lrn"),
                 serializer.validated_data.get("section"),
             )
-        except ValidationError as e:
-            # Propagate Django validation errors as DRF validation errors
-            from rest_framework.exceptions import ValidationError as DRFValidationError
-
-            raise DRFValidationError(detail=e.messages)
-        except Exception as e:
-            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except ValidationError as exc:
+            raise DRFValidationError(detail=exc.messages) from exc
+        except Exception:
+            logger.exception("Unexpected registration failure for %s", request.data.get("username"))
+            return Response(
+                {"detail": "Unable to create the account. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
@@ -220,9 +218,21 @@ class RegisterViewSet(ModelViewSet):
 
 
 class TeacherViewSet(viewsets.ModelViewSet):
-    queryset = Teacher.objects.all()
     serializer_class = TeacherSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return Teacher.objects.select_related(
+            "user_id",
+            "user_id__teacher",
+            "user_id__advising_section",
+            "user_id__student",
+        ).all()
+
+    def get_permissions(self):
+        if self.action == "me":
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
     @action(detail=False, methods=["get"])
     def me(self, request):
@@ -239,33 +249,27 @@ class TeacherViewSet(viewsets.ModelViewSet):
 @method_decorator(csrf_exempt, name="dispatch")
 class LogoutViewSet(viewsets.ViewSet):
     permission_classes = [permissions.AllowAny]
-    authentication_classes = []  # Allow calling logout even if token is expired
+    authentication_classes = []
 
     def create(self, request):
-        try:
-            logger.info(f"Logout attempt for user: {request.user}")
-            refresh_token = request.COOKIES.get(
-                settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"]
-            )
-            if refresh_token:
-                logger.debug("Blacklisting refresh token in logout.")
-                token = RefreshToken(refresh_token)
-                token.blacklist()
+        refresh_token = request.COOKIES.get(settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"])
+        if refresh_token:
+            try:
+                RefreshToken(refresh_token).blacklist()
+            except TokenError:
+                logger.info("Logout received an expired or invalid refresh token.")
 
-            response = Response(
-                {"detail": "Successfully logged out"}, status=status.HTTP_200_OK
-            )
-            response.delete_cookie(settings.SIMPLE_JWT["AUTH_COOKIE"], path="/")
-            response.delete_cookie(settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"], path="/")
-            logger.info(f"User {request.user} logged out successfully.")
-            return response
-        except Exception as e:
-            logger.error(f"Logout error for user {request.user}: {str(e)}")
-            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        response = Response(
+            {"detail": "Successfully logged out"}, status=status.HTTP_200_OK
+        )
+        response.delete_cookie(settings.SIMPLE_JWT["AUTH_COOKIE"], path="/")
+        response.delete_cookie(settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"], path="/")
+        logger.info("User %s logged out successfully.", request.user)
+        return response
 
 
 class SystemStatsViewSet(viewsets.ViewSet):
-    permission_classes = [permissions.IsAuthenticated, permissions.IsAdminUser]
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
 
     def list(self, request):
         return Response(
@@ -280,14 +284,32 @@ class SystemStatsViewSet(viewsets.ViewSet):
 
 
 class StudentViewSet(ModelViewSet):
-    queryset = Student.objects.all()
     serializer_class = StudentSerializer
     permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
     filterset_fields = ["section"]
     search_fields = ["first_name", "last_name", "lrn", "user_id__email"]
 
-    # func for getting students for a specific section
+    def get_queryset(self):
+        return Student.objects.select_related(
+            "section",
+            "user_id",
+            "user_id__student",
+            "user_id__teacher",
+            "user_id__advising_section",
+        ).all()
+
+    def get_permissions(self):
+        if self.action in {"force_password_reset", "me"}:
+            return [permissions.IsAuthenticated()]
+        if self.action in {
+            "students_for_section",
+            "adviser_bulk_import_csv",
+            "adviser_manual_import",
+        }:
+            return [permissions.IsAuthenticated(), IsTeacher()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
+
     @action(
         detail=False, methods=["post"], permission_classes=[permissions.IsAuthenticated]
     )
@@ -299,6 +321,11 @@ class StudentViewSet(ModelViewSet):
                 {"detail": "Only students can perform this action."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+        if not student.requires_password_change:
+            return Response(
+                {"detail": "A password change is not required for this account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         new_password = request.data.get("new_password")
         if not new_password:
@@ -307,20 +334,24 @@ class StudentViewSet(ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if len(new_password) < 8:
+        try:
+            validate_password(new_password, user=user)
+        except ValidationError as exc:
             return Response(
-                {"detail": "Password must be at least 8 characters long."},
+                {"detail": " ".join(exc.messages)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # update password
-        user.set_password(new_password)
-        user.save()
-
-        # clear initial password and flag
-        student.initial_password = None
-        student.requires_password_change = False
-        student.save()
+        with transaction.atomic():
+            user.set_password(new_password)
+            user.save(update_fields=["password"])
+            student.initial_password = None
+            student.requires_password_change = False
+            student.save(
+                update_fields=["initial_password", "requires_password_change"]
+            )
+            for token in OutstandingToken.objects.filter(user=user):
+                BlacklistedToken.objects.get_or_create(token=token)
 
         return Response(
             {"detail": "Password reset successfully."}, status=status.HTTP_200_OK
@@ -328,23 +359,29 @@ class StudentViewSet(ModelViewSet):
 
     @action(detail=False, methods=["get"], permission_classes=[IsTeacher])
     def students_for_section(self, request):
-        section = request.query_params.get("section")
-        # validate the section
-        # check whether the section parameter has been provided
-        if not section:
+        section_id = request.query_params.get("section")
+        if not section_id:
             return Response(
                 {"detail": "Section is required"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        # check whether the section exists in the database
-        try:
-            section = Section.objects.get(pk=section)
-        except Section.DoesNotExist:
-            return Response(
-                {"detail": "Section does not exist"}, status=status.HTTP_404_NOT_FOUND
-            )
+        sections = Section.objects.all()
+        if not request.user.is_superuser:
+            sections = sections.filter(
+                Q(adviser=request.user)
+                | Q(teacherassignment__teacher=request.user)
+                | Q(analysisdocument__teacher=request.user)
+            ).distinct()
+        section = get_object_or_404(sections, pk=section_id)
 
-        students = Student.objects.filter(section=section)
+        students = Student.objects.filter(section=section).select_related(
+            "section",
+            "user_id",
+            "user_id__student",
+            "user_id__student__section",
+            "user_id__teacher",
+            "user_id__advising_section",
+        )
         serializer = StudentSerializer(
             students, many=True, context={"request": request}
         )
@@ -359,8 +396,6 @@ class StudentViewSet(ModelViewSet):
             )
 
         # Check if the teacher has an advisory section
-        from Test_Management.models import Section
-
         advising_section = Section.objects.filter(adviser=request.user).first()
         if not advising_section:
             return Response(
@@ -371,16 +406,15 @@ class StudentViewSet(ModelViewSet):
         try:
             # We pass the advising_section to ensure only students for this section are allowed
             process_csv_import(file, allowed_section=advising_section)
-        except DRFValidationError as e:
-            error_msg = e.detail
-            logger.error(f"Adviser CSV Import DRF Error: {error_msg}")
+        except DRFValidationError as exc:
+            logger.warning("Adviser CSV import rejected: %s", exc.detail)
             return Response(
-                {"Validation Error": error_msg}, status=status.HTTP_400_BAD_REQUEST
+                {"detail": exc.detail}, status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception as e:
-            logger.error(f"Adviser CSV Import Unexpected Error: {str(e)}")
+        except Exception as exc:
+            logger.exception("Adviser CSV import failed.")
             return Response(
-                {"Validation Error": str(e)}, status=status.HTTP_400_BAD_REQUEST
+                {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
             )
 
         return Response(
@@ -400,8 +434,6 @@ class StudentViewSet(ModelViewSet):
             )
 
         # Check if the teacher has an advisory section
-        from Test_Management.models import Section
-
         advising_section = Section.objects.filter(adviser=request.user).first()
         if not advising_section:
             return Response(
@@ -411,15 +443,18 @@ class StudentViewSet(ModelViewSet):
 
         try:
             process_manual_import(students, allowed_section=advising_section)
-        except DRFValidationError as e:
-            error_msg = e.detail
-            if isinstance(error_msg, list) and len(error_msg) > 0:
+        except DRFValidationError as exc:
+            error_msg = exc.detail
+            if isinstance(error_msg, list) and error_msg:
                 error_msg = error_msg[0]
             return Response(
-                {"Validation Error": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
+                {"detail": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception as e:
-            return Response({"Error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:
+            logger.exception("Adviser manual import failed.")
+            return Response(
+                {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
 
         return Response(
             {
@@ -452,17 +487,18 @@ class StudentViewSet(ModelViewSet):
         # pass into services
         try:
             process_csv_import(file)
-        except DRFValidationError as e:
-            print(e.detail)
-            error_msg = e.detail
-            if isinstance(error_msg, list) and len(error_msg) > 0:
+        except DRFValidationError as exc:
+            error_msg = exc.detail
+            if isinstance(error_msg, list) and error_msg:
                 error_msg = error_msg[0]
             return Response(
-                {"Validation Error": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
+                {"detail": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception as e:
-            print(e)
-            return Response({"Error: ": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:
+            logger.exception("Bulk CSV import failed.")
+            return Response(
+                {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
         return Response(
             {"detail": "Students imported successfully"}, status=status.HTTP_200_OK
         )
@@ -477,22 +513,34 @@ class StudentViewSet(ModelViewSet):
         # pass into services
         try:
             process_manual_import(students)
-        except DRFValidationError as e:
-            error_msg = e.detail
-            if isinstance(error_msg, list) and len(error_msg) > 0:
+        except DRFValidationError as exc:
+            error_msg = exc.detail
+            if isinstance(error_msg, list) and error_msg:
                 error_msg = error_msg[0]
             return Response(
-                {"Validation Error": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
+                {"detail": str(error_msg)}, status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception as e:
-            return Response({"Error: ": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:
+            logger.exception("Manual import failed.")
+            return Response(
+                {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
         return Response(
             {"detail": "Students imported successfully"}, status=status.HTTP_200_OK
         )
 
 
+from rest_framework.parsers import MultiPartParser
+from rest_framework.response import Response
+from rest_framework_simplejwt.exceptions import TokenError
+
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class CookieTokenRefreshView(TokenRefreshView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "token_refresh"
+
     def post(self, request, *args, **kwargs):
         refresh_token = request.COOKIES.get(settings.SIMPLE_JWT["AUTH_COOKIE_REFRESH"])
 
@@ -507,9 +555,9 @@ class CookieTokenRefreshView(TokenRefreshView):
 
         try:
             response = super().post(request, *args, **kwargs)
-        except Exception as e:
-            logger.error(f"Token refresh failed: {str(e)}")
-            raise e
+        except Exception:
+            logger.exception("Token refresh failed.")
+            raise
 
         if response.status_code == 200:
             access_token = response.data.get("access")
@@ -538,242 +586,302 @@ class CookieTokenRefreshView(TokenRefreshView):
                 )
 
             # Remove tokens from response body for security
-            if "access" in response.data:
-                del response.data["access"]
-            if "refresh" in response.data:
-                del response.data["refresh"]
+            response.data.pop("access", None)
+            response.data.pop("refresh", None)
             logger.info("Successfully refreshed session cookies.")
 
         return response
 
 
-import os
-import sqlite3
-import datetime
-from django.http import FileResponse
-from rest_framework.parsers import MultiPartParser
+class _DeletingFileResponse(FileResponse):
+    """FileResponse that removes its temporary source file once closed."""
+
+    def __init__(self, *args, delete_path=None, **kwargs):
+        self._delete_path = delete_path
+        super().__init__(*args, **kwargs)
+
+    def close(self):
+        super().close()
+        path, self._delete_path = self._delete_path, None
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                logger.warning("Could not remove temporary backup file %s", path)
+
 
 class BackupViewSet(viewsets.ViewSet):
+    """Database export, import, and local backup management (SQLite only)."""
+
     permission_classes = [permissions.IsAuthenticated, IsAdminUser]
-    
+    MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+    def _db_path(self):
+        database = settings.DATABASES["default"]
+        if "sqlite3" not in database.get("ENGINE", ""):
+            raise RuntimeError("Database backup is only supported for SQLite.")
+        return os.path.abspath(database["NAME"])
+
+    @staticmethod
+    def _backup_dir():
+        return os.path.abspath(os.path.join(settings.BASE_DIR, "backups"))
+
+    @staticmethod
+    def _sqlite_backup(source_path, target_path):
+        src = sqlite3.connect(source_path)
+        try:
+            dst = sqlite3.connect(target_path)
+            try:
+                with dst:
+                    src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+
+    @staticmethod
+    def _validate_sqlite_backup(path):
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                integrity = conn.execute("PRAGMA integrity_check").fetchone()
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("Invalid database file format.") from exc
+
+        if not integrity or integrity[0] != "ok":
+            raise ValueError("Backup file failed the SQLite integrity check.")
+        if "auth_user" not in tables or not any(
+            table.startswith("Test_Management_") for table in tables
+        ):
+            raise ValueError(
+                "Invalid backup file. Required application tables are missing."
+            )
+
+    def _restore_from_file(self, source_path):
+        target_path = self._db_path()
+        for connection in connections.all():
+            connection.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = target_path + suffix
+            if os.path.exists(sidecar):
+                os.remove(sidecar)
+        shutil.copyfile(source_path, target_path)
+
+    def _local_backup_path(self, filename):
+        filename = os.path.basename(str(filename or ""))
+        if not (filename.startswith("backup_") and filename.endswith(".db")):
+            return None
+        backup_dir = self._backup_dir()
+        path = os.path.abspath(os.path.join(backup_dir, filename))
+        if os.path.commonpath([path, backup_dir]) != backup_dir:
+            return None
+        return path
+
     @action(detail=False, methods=["get"])
     def export_db(self, request):
-        """
-        Export the current database state as a downloadable backup file.
-        """
-        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
-        if not os.path.exists(db_path):
-            return Response({"detail": "Database file not found"}, status=status.HTTP_404_NOT_FOUND)
-        
-        temp_backup_path = os.path.join(settings.BASE_DIR, "media", "temp_export.db")
-        os.makedirs(os.path.dirname(temp_backup_path), exist_ok=True)
-        
+        """Export the current database state as a downloadable backup file."""
         try:
-            src = sqlite3.connect(db_path)
-            dst = sqlite3.connect(temp_backup_path)
-            with dst:
-                src.backup(dst)
-            dst.close()
-            src.close()
-            
-            response = FileResponse(open(temp_backup_path, 'rb'), as_attachment=True, filename=f"esptfa_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
-            return response
-        except Exception as e:
-            return Response({"detail": f"Export failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            db_path = self._db_path()
+        except RuntimeError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if not os.path.exists(db_path):
+            return Response(
+                {"detail": "Database file not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        fd, temp_path = tempfile.mkstemp(prefix="esptfa_export_", suffix=".db")
+        os.close(fd)
+        try:
+            self._sqlite_backup(db_path, temp_path)
+            filename = (
+                f"esptfa_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            )
+            return _DeletingFileResponse(
+                open(temp_path, "rb"),
+                as_attachment=True,
+                filename=filename,
+                delete_path=temp_path,
+            )
+        except Exception:
+            logger.exception("Database export failed.")
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            return Response(
+                {"detail": "Database export failed."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
     @action(detail=False, methods=["post"], parser_classes=[MultiPartParser])
     def import_db(self, request):
-        """
-        Upload a previously saved backup file to restore the database.
-        """
-        file_obj = request.FILES.get('backup_file')
+        """Upload a previously saved backup file to restore the database."""
+        file_obj = request.FILES.get("backup_file")
         if not file_obj:
-            return Response({"detail": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST)
-        
-        temp_import_path = os.path.join(settings.BASE_DIR, "media", "temp_import.db")
-        os.makedirs(os.path.dirname(temp_import_path), exist_ok=True)
-        
-        with open(temp_import_path, 'wb+') as temp_file:
-            for chunk in file_obj.chunks():
-                temp_file.write(chunk)
-                
-        try:
-            conn = sqlite3.connect(temp_import_path)
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-            tables = [row[0] for row in cursor.fetchall()]
-            conn.close()
-            
-            if 'auth_user' not in tables:
-                return Response({"detail": "Invalid backup file. The database is missing necessary system tables."}, status=status.HTTP_400_BAD_REQUEST)
-        except Exception as e:
-            if os.path.exists(temp_import_path):
-                os.remove(temp_import_path)
-            return Response({"detail": f"Invalid database file format: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
-            
-        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
-        try:
-            from django.db import connections
-            import shutil
-            
-            # Close all active Django database connections
-            for conn in connections.all():
-                conn.close()
-                
-            # Physically copy/overwrite the database file
-            shutil.copyfile(temp_import_path, db_path)
-            
-            # Delete SQLite WAL and SHM files if they exist to prevent journal recovery issues
-            wal_path = db_path + "-wal"
-            shm_path = db_path + "-shm"
-            if os.path.exists(wal_path):
-                try:
-                    os.remove(wal_path)
-                except Exception:
-                    pass
-            if os.path.exists(shm_path):
-                try:
-                    os.remove(shm_path)
-                except Exception:
-                    pass
-            
-            if os.path.exists(temp_import_path):
-                os.remove(temp_import_path)
-                
-            return Response({"detail": "Database restored successfully!"})
-        except Exception as e:
-            if os.path.exists(temp_import_path):
-                os.remove(temp_import_path)
-            return Response({"detail": f"Restore failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response(
+                {"detail": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        if file_obj.size and file_obj.size > self.MAX_UPLOAD_BYTES:
+            return Response(
+                {"detail": "Backup file is too large."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="esptfa_import_") as tmp_dir:
+            temp_path = os.path.join(tmp_dir, "upload.db")
+            with open(temp_path, "wb") as handle:
+                for chunk in file_obj.chunks():
+                    handle.write(chunk)
+            try:
+                self._validate_sqlite_backup(temp_path)
+            except ValueError as exc:
+                return Response(
+                    {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+                )
+            try:
+                self._restore_from_file(temp_path)
+            except Exception:
+                logger.exception("Database restore from uploaded backup failed.")
+                return Response(
+                    {"detail": "Restore failed."},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+
+        return Response({"detail": "Database restored successfully!"})
 
     @action(detail=False, methods=["post"])
     def create_local_backup(self, request):
-        """
-        Create a local backup file on the server.
-        """
-        backup_dir = os.path.join(settings.BASE_DIR, "backups")
+        """Create a local backup file on the server."""
+        try:
+            db_path = self._db_path()
+        except RuntimeError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        backup_dir = self._backup_dir()
         os.makedirs(backup_dir, exist_ok=True)
-        
-        timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-        label = request.data.get('label', '').strip()
-        safe_label = "".join(c for c in label if c.isalnum() or c in (' ', '_', '-')).rstrip()
-        safe_label = safe_label.replace(' ', '_')
-        
+
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        label = str(request.data.get("label", "") or "").strip()[:60]
+        safe_label = "".join(
+            character for character in label if character.isalnum() or character in " _-"
+        ).strip()
+        safe_label = safe_label.replace(" ", "_")
+
         filename = f"backup_{timestamp}"
         if safe_label:
             filename += f"_{safe_label}"
         filename += ".db"
-        
-        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
         backup_path = os.path.join(backup_dir, filename)
-        
+
         try:
-            src = sqlite3.connect(db_path)
-            dst = sqlite3.connect(backup_path)
-            with dst:
-                src.backup(dst)
-            dst.close()
-            src.close()
-            
-            return Response({"detail": f"Backup '{filename}' created successfully!"})
-        except Exception as e:
-            return Response({"detail": f"Failed to create local backup: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            self._sqlite_backup(db_path, backup_path)
+        except Exception:
+            logger.exception("Failed to create local backup.")
+            return Response(
+                {"detail": "Failed to create local backup."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response({"detail": f"Backup '{filename}' created successfully!"})
 
     @action(detail=False, methods=["get"])
     def list_local_backups(self, request):
-        """
-        List all local backup files available on the server.
-        """
-        backup_dir = os.path.join(settings.BASE_DIR, "backups")
+        """List all local backup files available on the server."""
+        backup_dir = self._backup_dir()
         if not os.path.exists(backup_dir):
             return Response([])
-            
+
         backups = []
-        for file in os.listdir(backup_dir):
-            if file.endswith('.db') and file.startswith('backup_'):
-                path = os.path.join(backup_dir, file)
-                stat = os.stat(path)
-                
-                parts = file.replace('backup_', '').replace('.db', '').split('_')
-                date_part = parts[0]
-                time_part = parts[1]
-                label = " ".join(parts[2:]) if len(parts) > 2 else "Manual Save"
-                label = label.replace('_', ' ')
-                
-                formatted_date = f"{date_part} {time_part.replace('-', ':')}"
-                
-                backups.append({
-                    "filename": file,
+        for filename in os.listdir(backup_dir):
+            if not (filename.endswith(".db") and filename.startswith("backup_")):
+                continue
+            path = os.path.join(backup_dir, filename)
+            stat = os.stat(path)
+            remainder = filename[len("backup_") : -len(".db")]
+            parts = remainder.split("_", 2)
+            date_part = parts[0] if parts else ""
+            time_part = parts[1] if len(parts) > 1 else ""
+            label = parts[2].replace("_", " ") if len(parts) > 2 else "Manual Save"
+            formatted_date = " ".join(
+                part for part in (date_part, time_part.replace("-", ":")) if part
+            )
+            backups.append(
+                {
+                    "filename": filename,
                     "created_at": formatted_date,
-                    "label": label,
-                    "size_bytes": stat.st_size
-                })
-                
-        backups.sort(key=lambda x: x['created_at'], reverse=True)
+                    "label": label or "Manual Save",
+                    "size_bytes": stat.st_size,
+                }
+            )
+
+        backups.sort(key=lambda item: item["filename"], reverse=True)
         return Response(backups)
 
     @action(detail=False, methods=["post"])
     def restore_local_backup(self, request):
-        """
-        Restore the database from a local backup file.
-        """
-        filename = request.data.get('filename')
+        """Restore the database from a local backup file."""
+        filename = request.data.get("filename")
         if not filename:
-            return Response({"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST)
-            
-        filename = os.path.basename(filename)
-        backup_path = os.path.join(settings.BASE_DIR, "backups", filename)
-        
+            return Response(
+                {"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        backup_path = self._local_backup_path(filename)
+        if not backup_path:
+            return Response(
+                {"detail": "Invalid backup filename"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not os.path.exists(backup_path):
-            return Response({"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND)
-            
-        db_path = os.path.abspath(settings.DATABASES['default']['NAME'])
+            return Response(
+                {"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND
+            )
         try:
-            from django.db import connections
-            import shutil
-            
-            # Close all active Django database connections
-            for conn in connections.all():
-                conn.close()
-                
-            # Physically copy/overwrite the database file from backup
-            shutil.copyfile(backup_path, db_path)
-            
-            # Delete SQLite WAL and SHM files if they exist to prevent journal recovery issues
-            wal_path = db_path + "-wal"
-            shm_path = db_path + "-shm"
-            if os.path.exists(wal_path):
-                try:
-                    os.remove(wal_path)
-                except Exception:
-                    pass
-            if os.path.exists(shm_path):
-                try:
-                    os.remove(shm_path)
-                except Exception:
-                    pass
-            
-            return Response({"detail": "Database restored successfully from local backup!"})
-        except Exception as e:
-            return Response({"detail": f"Restore failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            self._validate_sqlite_backup(backup_path)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            self._restore_from_file(backup_path)
+        except Exception:
+            logger.exception("Restore from local backup failed.")
+            return Response(
+                {"detail": "Restore failed."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {"detail": "Database restored successfully from local backup!"}
+        )
 
     @action(detail=False, methods=["post"])
     def delete_local_backup(self, request):
-        """
-        Delete a local backup file from the server.
-        """
-        filename = request.data.get('filename')
+        """Delete a local backup file from the server."""
+        filename = request.data.get("filename")
         if not filename:
-            return Response({"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST)
-            
-        filename = os.path.basename(filename)
-        backup_path = os.path.join(settings.BASE_DIR, "backups", filename)
-        
+            return Response(
+                {"detail": "Filename is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        backup_path = self._local_backup_path(filename)
+        if not backup_path:
+            return Response(
+                {"detail": "Invalid backup filename"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not os.path.exists(backup_path):
-            return Response({"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND)
-            
+            return Response(
+                {"detail": "Backup file not found"}, status=status.HTTP_404_NOT_FOUND
+            )
         try:
             os.remove(backup_path)
-            return Response({"detail": "Backup file deleted successfully!"})
-        except Exception as e:
-            return Response({"detail": f"Delete failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except OSError:
+            logger.exception("Failed to delete local backup.")
+            return Response(
+                {"detail": "Delete failed."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response({"detail": "Backup file deleted successfully!"})

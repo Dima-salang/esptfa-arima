@@ -1,36 +1,23 @@
+import logging
+
 from Test_Management.models import AnalysisDocument
 from arima_model.arima_model import arima_driver
-import logging
 
 logger = logging.getLogger(__name__)
 
+
 def process_analysis_document(document_id):
-    """Run ARIMA on uploaded document asynchronously."""
+    """Run analysis for an uploaded document and mark its final status."""
+    document = AnalysisDocument.objects.get(analysis_document_id=document_id)
     try:
-        document = AnalysisDocument.objects.get(analysis_document_id=document_id)
-        document_status = arima_driver(document)  # Run ARIMA in the background
-
-        # Update the document status based on the processing result
-        document.status = document_status  # Assuming arima_driver returns a boolean status
-        document.save()
-
-        final_status = document.status
-        status_text = "Analyzed" if final_status else "Processing Error"
-
-
-        if not final_status:
-            document.delete()
-    except AnalysisDocument.DoesNotExist:
-        logger.error(f"Document with ID {document_id} does not exist.")
+        success = arima_driver(document)
+    except Exception:
+        logger.exception("ARIMA processing failed for document %s", document_id)
+        document.status = False
+        document.save(update_fields=["status"])
         raise
-    except Exception as e:
-        logger.error(f"Error during ARIMA processing for document {document_id}: {str(e)}", exc_info=True) # Log traceback
-        if document: # Check if document was fetched before the error
-            try:
-                # Attempt to mark status as failed (or keep as False if not changed)
-                document.status = False # Mark as failed explicitly if needed
-                document.save()
 
-            except Exception as inner_e:
-                 logger.error(f"Failed to send error event for document {document_id}: {str(inner_e)}")
-        raise # Re-raise the exception
+    if not success:
+        document.status = False
+        document.save(update_fields=["status"])
+    return bool(success)

@@ -127,15 +127,6 @@ class TestTopic(models.Model):
     class Meta:
         ordering = ["-topic_id"]
 
-    @classmethod
-    def get_or_create_topic(cls, topic_name):
-        """Get existing topic or create a new one (handles duplicates)"""
-        topic_name = topic_name.strip()
-        try:
-            return cls.objects.get(topic_name__iexact=topic_name)
-        except cls.DoesNotExist:
-            return cls.objects.create(topic_name=topic_name)
-
 
 class TestTopicMapping(models.Model):
     """Maps test numbers to topics for a specific analysis document"""

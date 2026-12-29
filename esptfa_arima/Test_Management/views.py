@@ -1,50 +1,100 @@
-from django.http import HttpRequest, JsonResponse
-from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib import messages
-from django.forms import forms
-from arima_model.tasks import process_analysis_document
-from django.core.exceptions import ObjectDoesNotExist
-from .forms import AnalysisDocumentForm
-from django.contrib.auth.decorators import login_required
-from Authentication.models import Teacher
-from arima_model.arima_model import arima_driver, preprocess_data
-from django.views.generic import ListView, DetailView
-from django.contrib.auth.mixins import LoginRequiredMixin
-from django.db.models import Avg, Max, Min, F, ExpressionWrapper, FloatField
 import logging
+import math
+import uuid
+from enum import Enum
 from typing import TypedDict, cast
-from django.db import transaction
-from django.core.files.base import ContentFile
-from utils.decorators.decorators import teacher_required
-from utils.mixins.mixins import TeacherRequiredMixin
-from utils.insights import get_visualization_insights, get_gemini_insights
 
-logger = logging.getLogger("arima_model")
-import pandas as pd
-from rest_framework import viewsets, permissions, status, filters
-from rest_framework.exceptions import PermissionDenied
-from .permissions.permissions import IsTeacher
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.shortcuts import get_object_or_404
+from django_filters.rest_framework import DjangoFilterBackend
+from pydantic import ValidationError as PydanticValidationError
+from rest_framework import filters, permissions, serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
-from .serializers import *
-from .models import *
+
+from AI_Module.errors import AIConfigurationError, AIProviderError
+from Authentication.models import Student, Teacher
+from Authentication.permissions import IsAdminUser
+from Test_Management.prompt_template import ActivityType
+
+from .models import (
+    ActualPostTest,
+    AnalysisDocument,
+    AnalysisDocumentInsights,
+    AnalysisDocumentStatistic,
+    AnalysisGroup,
+    FormativeAssessmentScore,
+    FormativeAssessmentStatistic,
+    IdempotencyKey,
+    OptionalActivity,
+    OptionalActivityAnswer,
+    OptionalActivityAttempt,
+    OptionalActivityQuestion,
+    PredictedScore,
+    Quarter,
+    Section,
+    StudentScoresStatistic,
+    Subject,
+    TeacherAssignment,
+    TestDraft,
+    TestTopic,
+    TestTopicMapping,
+)
+from .permissions.permissions import IsTeacher
+from .serializers import (
+    ActualPostTestSerializer,
+    AnalysisDocumentInsightsSerializer,
+    AnalysisDocumentSerializer,
+    AnalysisDocumentStatisticSerializer,
+    AnalysisGroupDetailSerializer,
+    AnalysisGroupSerializer,
+    FormativeAssessmentScoreSerializer,
+    FormativeAssessmentStatisticSerializer,
+    IdempotencyKeySerializer,
+    OptionalActivityAnswerSerializer,
+    OptionalActivityAttemptSerializer,
+    OptionalActivityGenerationRequestSerializer,
+    OptionalActivityQuestionSerializer,
+    OptionalActivitySerializer,
+    OptionalActivityWithQuestionsSerializer,
+    PredictedScoreSerializer,
+    QuarterSerializer,
+    SectionSerializer,
+    StudentScoresStatisticSerializer,
+    SubjectSerializer,
+    TeacherAssignmentSerializer,
+    TestDraftCreateSerializer,
+    TestDraftSerializer,
+    TestTopicSerializer,
+)
 from .services.analysis_doc_service import (
+    DEFAULT_POST_TEST_MAX_SCORE,
     create_analysis_document,
-    create_topic_mappings,
-    create_topics,
-    get_or_create_draft,
     start_arima_model,
 )
-from django_filters.rest_framework import DjangoFilterBackend
-from enum import Enum
-
-from pydantic import ValidationError as PydanticValidationError
-from AI_Module.errors import AIConfigurationError, AIProviderError
-from Test_Management.prompt_template import ActivityType
 from .services.optional_activity_generation_service import (
     generate_and_save_optional_activities,
     generate_remedial_activities_for_support_topics,
 )
+
+logger = logging.getLogger("arima_model")
+
+
+def _document_queryset_for(user):
+    """Return analysis documents the user is allowed to see."""
+    queryset = AnalysisDocument.objects.select_related(
+        "subject", "quarter", "section", "teacher"
+    )
+    if user.is_superuser:
+        return queryset
+    if hasattr(user, "student"):
+        return queryset.filter(section=user.student.section)
+    return queryset.filter(teacher=user)
+
+
+
 
 
 class OptionalActivityGenerationRequestData(TypedDict):
@@ -155,317 +205,277 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
     ordering_fields = ["upload_date", "status"]
 
     def get_queryset(self):
-        user = self.request.user
-
-        # Superusers can see everything
-        if user.is_superuser:
-            return AnalysisDocument.objects.all().order_by("-upload_date")
-
-        # Check if student
-        if hasattr(user, "student"):
-            return AnalysisDocument.objects.filter(
-                section=user.student.section
-            ).order_by("-upload_date")
-
-        # Teachers see their own documents
-        return AnalysisDocument.objects.filter(teacher=user).order_by("-upload_date")
+        queryset = _document_queryset_for(self.request.user).order_by("-upload_date")
+        if self.action in {"list", "retrieve", "full_details"}:
+            queryset = queryset.prefetch_related(
+                "analysisdocumentstatistic_set",
+                "studentscoresstatistic_set",
+                "predictedscore_set",
+            )
+        return queryset
 
     def get_permissions(self):
-        # Actions allowed for both teachers and students
         if self.action in ["list", "retrieve", "student_analysis_detail"]:
             return [permissions.IsAuthenticated()]
-        # Actions restricted to teachers (create, full_details, etc.)
         return [permissions.IsAuthenticated(), IsTeacher()]
 
-    # define the create method
     def create(self, request, *args, **kwargs):
+        raw_draft_id = request.data.get("test_draft_id")
+        if not raw_draft_id:
+            return Response(
+                {"detail": "test_draft_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
-            # Get draft_id from request
-            draft_id = request.data.get("test_draft_id")
-            if not draft_id:
-                return Response(
-                    {"error": "test_draft_id is required"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+            draft_id = uuid.UUID(str(raw_draft_id))
+        except (ValueError, AttributeError, TypeError):
+            return Response(
+                {"detail": "test_draft_id must be a valid UUID."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-            # Fetch the draft object
-            draft = TestDraft.objects.get(pk=draft_id)
+        drafts = TestDraft.objects.select_related("subject", "quarter", "section_id")
+        if not request.user.is_superuser:
+            drafts = drafts.filter(user_teacher=request.user)
+        draft = drafts.filter(pk=draft_id).first()
+        if draft is None:
+            return Response(
+                {"detail": "Draft not found."}, status=status.HTTP_404_NOT_FOUND
+            )
 
-            # call the create_analysis_document function
+        try:
             document = create_analysis_document(draft)
-
-            # Start ARIMA process
-            start_arima_model(document)
-
+        except (ValueError, KeyError, TypeError, Student.DoesNotExist) as exc:
+            logger.warning("Invalid analysis draft %s: %s", draft.pk, exc)
             return Response(
-                {
-                    "message": "Analysis document created successfully",
-                    "analysis_document_id": document.analysis_document_id,
-                },
-                status=status.HTTP_201_CREATED,
+                {"detail": str(exc) if isinstance(exc, Student.DoesNotExist) else "Draft content is invalid and could not be analyzed."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-        except TestDraft.DoesNotExist:
-            return Response(
-                {"error": "Draft not found"}, status=status.HTTP_404_NOT_FOUND
-            )
-        except Exception as e:
-            logger.error(f"Error creating analysis document: {e}")
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+        start_arima_model(document)
+
+        return Response(
+            {
+                "message": "Analysis document created successfully",
+                "analysis_document_id": document.analysis_document_id,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
     @action(detail=True, methods=["get"])
     def full_details(self, request, pk=None):
-        try:
-            document = self.get_object()
-            if not document.status:
-                return Response(
-                    {"message": "Document is still being processed"},
-                    status=status.HTTP_202_ACCEPTED,
-                )
-
-            # 1. Base Stats
-            doc_stats = AnalysisDocumentStatistic.objects.filter(
-                analysis_document=document
-            ).first()
-            doc_stats_data = (
-                AnalysisDocumentStatisticSerializer(doc_stats).data
-                if doc_stats
-                else None
-            )
-
-            # 2. Topic Mapping
-            topics_mapping = TestTopicMapping.objects.filter(
-                analysis_document=document
-            ).select_related("topic")
-            topics_data = []
-            for tm in topics_mapping:
-                topics_data.append(
-                    {
-                        "mapping_id": tm.mapping_id,
-                        "test_number": tm.topic.test_number,
-                        "topic_name": tm.topic.topic_name,
-                        "max_score": tm.topic.max_score,
-                    }
-                )
-
-            # 3. Formative Assessment Statistics (Class level per test)
-            fa_stats = FormativeAssessmentStatistic.objects.filter(
-                analysis_document=document
-            ).order_by("formative_assessment_number")
-            fa_stats_data = FormativeAssessmentStatisticSerializer(
-                fa_stats, many=True
-            ).data
-
-            # 4. Student Statistics, Predictions, and raw scores
-            student_stats = StudentScoresStatistic.objects.filter(
-                analysis_document=document
-            ).select_related("student", "student__user_id")
-            predictions = PredictedScore.objects.filter(
-                analysis_document=document
-            ).select_related("student_id")
-            all_scores = FormativeAssessmentScore.objects.filter(
-                analysis_document=document
-            ).values("student_id__lrn", "test_number", "score", "passing_threshold")
-
-            # Create a lookup for predictions and actual scores
-            pred_lookup = {p.student_id.lrn: p for p in predictions}
-            actual_lookup = {
-                a.student.lrn: a
-                for a in ActualPostTest.objects.filter(analysis_document=document)
-            }
-
-            # Group scores by student for the matrix
-            scores_by_student = {}
-            for s in all_scores:
-                lrn = s["student_id__lrn"]
-                if lrn not in scores_by_student:
-                    scores_by_student[lrn] = {}
-                scores_by_student[lrn][s["test_number"]] = s["score"]
-
-            # Combine student stats and predictions
-            student_performance = []
-            for ss in student_stats:
-                pred = pred_lookup.get(ss.student.lrn)
-                prediction_score_percent = (
-                    (pred.score / pred.max_score) * 100
-                    if pred and pred.max_score
-                    else 0
-                )
-                actual = actual_lookup.get(ss.student.lrn)
-                student_performance.append(
-                    {
-                        "lrn": ss.student.lrn,
-                        "name": ss.student.full_name,
-                        "mean": ss.mean,
-                        "passing_rate": ss.passing_rate,
-                        "failing_rate": ss.failing_rate,
-                        "predicted_score": pred.score if pred else None,
-                        "predicted_status": pred.predicted_status if pred else "N/A",
-                        "prediction_score_percent": prediction_score_percent,
-                        "actual_score": actual.score if actual else None,
-                        "actual_max": actual.max_score if actual else None,
-                        "actual_status": actual.status if actual else None,
-                        "prediction_intervention": self.get_intervention(
-                            prediction_score_percent, "analysis_document"
-                        )
-                        if pred
-                        else {InterventionEnum.NA.value: "No data"},
-                        "actual_intervention": self.get_intervention(
-                            (actual.score / actual.max_score) * 100, "analysis_document"
-                        )
-                        if actual and actual.max_score
-                        else {InterventionEnum.NA.value: "No data"},
-                        "scores": scores_by_student.get(ss.student.lrn, {}),
-                        "sum_scores": ss.sum_scores,
-                        "max_possible_score": ss.max_possible_score,
-                    }
-                )
-
-            # 5. Insights
-            insights_obj = AnalysisDocumentInsights.objects.filter(
-                analysis_document=document
-            ).first()
-            insights_data = (
-                AnalysisDocumentInsightsSerializer(insights_obj).data
-                if insights_obj
-                else None
-            )
-
+        document = self.get_object()
+        if not document.status:
             return Response(
+                {"message": "Document is still being processed"},
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        doc_stats = AnalysisDocumentStatistic.objects.filter(
+            analysis_document=document
+        ).first()
+        doc_stats_data = (
+            AnalysisDocumentStatisticSerializer(doc_stats).data if doc_stats else None
+        )
+
+        topics_mapping = TestTopicMapping.objects.filter(
+            analysis_document=document
+        ).select_related("topic")
+        topics_data = [
+            {
+                "mapping_id": mapping.mapping_id,
+                "test_number": mapping.topic.test_number,
+                "topic_name": mapping.topic.topic_name,
+                "max_score": mapping.topic.max_score,
+            }
+            for mapping in topics_mapping
+        ]
+
+        fa_stats = FormativeAssessmentStatistic.objects.filter(
+            analysis_document=document
+        ).select_related("fa_topic").order_by("formative_assessment_number")
+        fa_stats_data = FormativeAssessmentStatisticSerializer(
+            fa_stats, many=True
+        ).data
+
+        student_stats = StudentScoresStatistic.objects.filter(
+            analysis_document=document
+        ).select_related("student", "student__user_id")
+        predictions = PredictedScore.objects.filter(
+            analysis_document=document
+        ).select_related("student_id")
+        all_scores = FormativeAssessmentScore.objects.filter(
+            analysis_document=document
+        ).values("student_id__lrn", "test_number", "score", "passing_threshold")
+
+        pred_lookup = {prediction.student_id.lrn: prediction for prediction in predictions}
+        actual_lookup = {
+            actual.student.lrn: actual
+            for actual in ActualPostTest.objects.filter(
+                analysis_document=document
+            ).select_related("student")
+        }
+
+        scores_by_student = {}
+        for score in all_scores:
+            scores_by_student.setdefault(score["student_id__lrn"], {})[
+                score["test_number"]
+            ] = score["score"]
+
+        student_performance = []
+        for stat in student_stats:
+            lrn = stat.student.lrn
+            pred = pred_lookup.get(lrn)
+            prediction_score_percent = (
+                (pred.score / pred.max_score) * 100 if pred and pred.max_score else 0
+            )
+            actual = actual_lookup.get(lrn)
+            student_performance.append(
                 {
-                    "document": AnalysisDocumentSerializer(document).data,
-                    "statistics": doc_stats_data,
-                    "topics": topics_data,
-                    "formative_assessments": fa_stats_data,
-                    "student_performance": student_performance,
-                    "insights": insights_data,
+                    "lrn": lrn,
+                    "name": stat.student.full_name,
+                    "mean": stat.mean,
+                    "passing_rate": stat.passing_rate,
+                    "failing_rate": stat.failing_rate,
+                    "predicted_score": pred.score if pred else None,
+                    "predicted_status": pred.predicted_status if pred else "N/A",
+                    "prediction_score_percent": prediction_score_percent,
+                    "actual_score": actual.score if actual else None,
+                    "actual_max": actual.max_score if actual else None,
+                    "actual_status": actual.status if actual else None,
+                    "prediction_intervention": self.get_intervention(
+                        prediction_score_percent, "analysis_document"
+                    )
+                    if pred
+                    else {InterventionEnum.NA.value: "No data"},
+                    "actual_intervention": self.get_intervention(
+                        (actual.score / actual.max_score) * 100, "analysis_document"
+                    )
+                    if actual and actual.max_score
+                    else {InterventionEnum.NA.value: "No data"},
+                    "scores": scores_by_student.get(lrn, {}),
+                    "sum_scores": stat.sum_scores,
+                    "max_possible_score": stat.max_possible_score,
                 }
             )
-        except Exception as e:
-            logger.error(f"Error in full_details: {e}")
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+
+        insights_obj = AnalysisDocumentInsights.objects.filter(
+            analysis_document=document
+        ).first()
+        insights_data = (
+            AnalysisDocumentInsightsSerializer(insights_obj).data
+            if insights_obj
+            else None
+        )
+
+        return Response(
+            {
+                "document": AnalysisDocumentSerializer(document).data,
+                "statistics": doc_stats_data,
+                "topics": topics_data,
+                "formative_assessments": fa_stats_data,
+                "student_performance": student_performance,
+                "insights": insights_data,
+            }
+        )
 
     @action(detail=True, methods=["get"])
     def student_analysis_detail(self, request, pk=None):
-        try:
-            document = self.get_object()
-            lrn = request.query_params.get("lrn")
-            if not lrn:
-                return Response(
-                    {"error": "LRN is required"}, status=status.HTTP_400_BAD_REQUEST
-                )
+        document = self.get_object()
+        lrn = request.query_params.get("lrn")
+        if not lrn:
+            return Response(
+                {"detail": "LRN is required."}, status=status.HTTP_400_BAD_REQUEST
+            )
 
-            # Security: If the user is a student, they can ONLY access their own LRN
-            if hasattr(request.user, "student"):
-                if request.user.student.lrn != lrn:
-                    return Response(
-                        {
-                            "error": "You do not have permission to view other students' statistics."
-                        },
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
-
-            student = get_object_or_404(Student, lrn=lrn)
-
-            # Student specific stats for this doc
-            ss_stats = StudentScoresStatistic.objects.filter(
-                analysis_document=document, student=student
-            ).first()
-
-            # Prediction
-            prediction = PredictedScore.objects.filter(
-                analysis_document=document, student_id=student
-            ).first()
-
-            # Actual Summative Test
-            actual = ActualPostTest.objects.filter(
-                analysis_document=document, student=student
-            ).first()
-
-            # Individual scores
-            scores_objs = FormativeAssessmentScore.objects.filter(
-                analysis_document=document, student_id=student
-            ).order_by("test_number")
-
-            # Class FA stats for comparison
-            # We use the serializer we just updated for fa_topic_name
-            fa_stats = FormativeAssessmentStatistic.objects.filter(
-                analysis_document=document
-            ).order_by("formative_assessment_number")
-
-            # prediction score percent
-            prediction_score_percent = 0
-            if prediction and prediction.max_score:
-                prediction_score_percent = (
-                    prediction.score / prediction.max_score
-                ) * 100
-
-            # Format scores to include topic name
-            scores_data = []
-            for s in scores_objs:
-                data = FormativeAssessmentScoreSerializer(s).data
-                # Find topic name from fa_stats if possible
-                topic_stat = next(
-                    (
-                        stat
-                        for stat in fa_stats
-                        if stat.formative_assessment_number == s.test_number
-                    ),
-                    None,
-                )
-                data["topic_name"] = (
-                    topic_stat.fa_topic.topic_name
-                    if topic_stat and topic_stat.fa_topic
-                    else f"Test {s.test_number}"
-                )
-                scores_data.append(data)
-
+        if hasattr(request.user, "student") and request.user.student.lrn != lrn:
             return Response(
                 {
-                    "student": {
-                        "lrn": student.lrn,
-                        "name": student.full_name,
-                    },
-                    "student_stats": StudentScoresStatisticSerializer(ss_stats).data
-                    if ss_stats
-                    else None,
-                    "prediction": PredictedScoreSerializer(prediction).data
-                    if prediction
-                    else None,
-                    "prediction_score_percent": prediction_score_percent,
-                    "actual_post_test": ActualPostTestSerializer(actual).data
-                    if actual
-                    else None,
-                    "prediction_intervention": self.get_intervention(
-                        prediction_score_percent, "student"
-                    )
-                    if prediction
-                    else "No intervention data available.",
-                    "actual_intervention": self.get_intervention(
-                        (actual.score / actual.max_score) * 100, "student"
-                    )
-                    if actual and actual.max_score
-                    else "No actual Summative Test data available.",
-                    "scores": scores_data,
-                    "class_averages": FormativeAssessmentStatisticSerializer(
-                        fa_stats, many=True
-                    ).data,
-                    "document": AnalysisDocumentSerializer(document).data,
-                }
+                    "detail": "You do not have permission to view other students' statistics."
+                },
+                status=status.HTTP_403_FORBIDDEN,
             )
-        except Exception as e:
-            logger.error(f"Error in student_analysis_detail: {e}")
-            return Response(
-                {"error": "Failed to fetch student statistics"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+
+        student = get_object_or_404(
+            Student.objects.select_related("section"),
+            lrn=lrn,
+            section=document.section,
+        )
+
+        ss_stats = StudentScoresStatistic.objects.filter(
+            analysis_document=document, student=student
+        ).first()
+        prediction = PredictedScore.objects.filter(
+            analysis_document=document, student_id=student
+        ).first()
+        actual = ActualPostTest.objects.filter(
+            analysis_document=document, student=student
+        ).first()
+        scores_objs = (
+            FormativeAssessmentScore.objects.filter(
+                analysis_document=document, student_id=student
             )
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            .select_related("topic_mapping__topic")
+            .order_by("test_number")
+        )
+        fa_stats = list(
+            FormativeAssessmentStatistic.objects.filter(
+                analysis_document=document
             )
+            .select_related("fa_topic")
+            .order_by("formative_assessment_number")
+        )
+        fa_stats_by_number = {
+            stat.formative_assessment_number: stat for stat in fa_stats
+        }
+
+        prediction_score_percent = 0
+        if prediction and prediction.max_score:
+            prediction_score_percent = (prediction.score / prediction.max_score) * 100
+
+        scores_data = []
+        for score in scores_objs:
+            data = FormativeAssessmentScoreSerializer(score).data
+            topic_stat = fa_stats_by_number.get(score.test_number)
+            data["topic_name"] = (
+                topic_stat.fa_topic.topic_name
+                if topic_stat and topic_stat.fa_topic
+                else f"Test {score.test_number}"
+            )
+            scores_data.append(data)
+
+        return Response(
+            {
+                "student": {"lrn": student.lrn, "name": student.full_name},
+                "student_stats": StudentScoresStatisticSerializer(ss_stats).data
+                if ss_stats
+                else None,
+                "prediction": PredictedScoreSerializer(prediction).data
+                if prediction
+                else None,
+                "prediction_score_percent": prediction_score_percent,
+                "actual_post_test": ActualPostTestSerializer(actual).data
+                if actual
+                else None,
+                "prediction_intervention": self.get_intervention(
+                    prediction_score_percent, "student"
+                )
+                if prediction
+                else "No intervention data available.",
+                "actual_intervention": self.get_intervention(
+                    (actual.score / actual.max_score) * 100, "student"
+                )
+                if actual and actual.max_score
+                else "No actual Summative Test data available.",
+                "scores": scores_data,
+                "class_averages": FormativeAssessmentStatisticSerializer(
+                    fa_stats, many=True
+                ).data,
+                "document": AnalysisDocumentSerializer(
+                    document, context=self.get_serializer_context()
+                ).data,
+            }
+        )
 
     def get_intervention(self, prediction_score_percent, type: str):
         if prediction_score_percent is None:
@@ -511,13 +521,19 @@ class AnalysisDocumentViewSet(viewsets.ModelViewSet):
 
 
 class PredictedScoreViewSet(viewsets.ModelViewSet):
-    queryset = PredictedScore.objects.all()
     serializer_class = PredictedScoreSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
+
     def get_queryset(self):
         user = self.request.user
-        queryset = PredictedScore.objects.all()
+        queryset = PredictedScore.objects.select_related(
+            "student_id", "analysis_document"
+        ).all()
 
         analysis_document_id = self.request.query_params.get(
             "analysis_document_id", None
@@ -525,11 +541,11 @@ class PredictedScoreViewSet(viewsets.ModelViewSet):
         if analysis_document_id:
             queryset = queryset.filter(analysis_document_id=analysis_document_id)
 
+        if user.is_superuser:
+            return queryset
         if hasattr(user, "student"):
             return queryset.filter(student_id=user.student)
-        elif not user.is_superuser:
-            return queryset.filter(analysis_document__teacher=user)
-        return queryset
+        return queryset.filter(analysis_document__teacher=user)
 
 
 class TestDraftViewSet(viewsets.ModelViewSet):
@@ -552,98 +568,123 @@ class TestDraftViewSet(viewsets.ModelViewSet):
     ]
     ordering_fields = ["created_at", "updated_at", "status"]
 
-    # gets or creates the draft if it doesn't exist
-    # if it does not exist, the idempotency key for it also created and is returned
     def create(self, request, *args, **kwargs):
-        idempotency_key = request.headers.get("Idempotency-Key")
-
-        if not idempotency_key:
+        raw_key = request.headers.get("Idempotency-Key")
+        if not raw_key:
             return Response(
-                {"error": "Idempotency-Key header is required"},
+                {"detail": "Idempotency-Key header is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            idempotency_key = uuid.UUID(str(raw_key))
+        except (ValueError, AttributeError, TypeError):
+            return Response(
+                {"detail": "Idempotency-Key must be a valid UUID."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Resolve IDs to model instances
-        try:
-            subject_id = request.data.get("subject")
-            quarter_id = request.data.get("quarter")
-            section_id = request.data.get("section_id")
-
-            subject = Subject.objects.get(pk=subject_id) if subject_id else None
-            quarter = Quarter.objects.get(pk=quarter_id) if quarter_id else None
-            section = Section.objects.get(pk=section_id) if section_id else None
-        except ObjectDoesNotExist as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
-
-        draft = get_or_create_draft(
-            idempotency_key,
-            request.user,
-            title=request.data.get("title"),
-            quarter=quarter,
-            subject=subject,
-            section_id=section,
-            test_content=request.data.get("test_content", {}),
-            status=request.data.get("status", "draft"),
-        )
-
-        if not draft:
-            return Response(
-                {"error": "Internal server error retrieving or creating draft"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        def existing_draft_response():
+            existing = (
+                IdempotencyKey.objects.select_related("user")
+                .filter(idempotency_key=idempotency_key)
+                .first()
             )
+            if existing is None:
+                return None
+            if existing.user_id != request.user.pk:
+                return Response(
+                    {"detail": "This Idempotency-Key has already been used."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            draft = (
+                TestDraft.objects.select_related("subject", "quarter", "section_id")
+                .filter(test_draft_id=existing.returned_draft_key)
+                .first()
+            )
+            if draft is None:
+                return Response(
+                    {"detail": "The draft for this Idempotency-Key no longer exists."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            return Response(self.get_serializer(draft).data, status=status.HTTP_200_OK)
 
-        # Update test_content if provided (for subsequent calls with same key)
-        test_content = request.data.get("test_content")
-        if test_content is not None:
-            draft.test_content = test_content
-            draft.status = request.data.get("status", draft.status)
-            draft.title = request.data.get("title", draft.title)
-            draft.save()
+        replay_response = existing_draft_response()
+        if replay_response is not None:
+            return replay_response
 
-        serializer = self.get_serializer(draft)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        serializer = TestDraftCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            with transaction.atomic():
+                replay_response = existing_draft_response()
+                if replay_response is not None:
+                    return replay_response
+                draft = TestDraft.objects.create(
+                    user_teacher=request.user, **serializer.validated_data
+                )
+                IdempotencyKey.objects.create(
+                    idempotency_key=idempotency_key,
+                    user=request.user,
+                    returned_draft_key=draft.test_draft_id,
+                )
+        except IntegrityError:
+            replay_response = existing_draft_response()
+            if replay_response is not None:
+                return replay_response
+            raise
+
+        return Response(self.get_serializer(draft).data, status=status.HTTP_201_CREATED)
 
     def get_queryset(self):
-        return TestDraft.objects.filter(user_teacher=self.request.user).order_by(
-            "-created_at"
+        return (
+            TestDraft.objects.select_related("subject", "quarter", "section_id")
+            .filter(user_teacher=self.request.user)
+            .order_by("-created_at")
         )
 
 
 class IdempotencyKeyViewSet(viewsets.ModelViewSet):
     queryset = IdempotencyKey.objects.all()
     serializer_class = IdempotencyKeySerializer
-
-    # define the permissions
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
 
 
 class TestTopicViewSet(viewsets.ModelViewSet):
     queryset = TestTopic.objects.all()
     serializer_class = TestTopicSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
 
 class SubjectViewSet(viewsets.ModelViewSet):
     queryset = Subject.objects.all()
     serializer_class = SubjectSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
-        # if the user is a superuser, return all subjects
-        if self.request.user.is_superuser:
-            return Subject.objects.all()
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
-        # filter by teacher assignment
-        teacher_assignments = TeacherAssignment.objects.filter(
-            teacher=self.request.user
-        )
-        return Subject.objects.filter(
-            pk__in=teacher_assignments.values_list("subject_id", flat=True)
-        )
+    def get_queryset(self):
+        user = self.request.user
+        if user.is_superuser or hasattr(user, "student"):
+            return Subject.objects.all()
+        if hasattr(user, "teacher"):
+            teacher_assignments = TeacherAssignment.objects.filter(teacher=user)
+            assigned = set(
+                teacher_assignments.values_list("subject_id", flat=True)
+            )
+            return Subject.objects.filter(
+                Q(pk__in=assigned)
+                | Q(testtopic__testtopicmapping__analysis_document__teacher=user)
+            ).distinct()
+        return Subject.objects.none()
 
 
 class SectionViewSet(viewsets.ModelViewSet):
@@ -651,180 +692,288 @@ class SectionViewSet(viewsets.ModelViewSet):
     serializer_class = SectionSerializer
     permission_classes = [permissions.AllowAny]
 
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
+
     def get_queryset(self):
-        # if the user is an anonymous user, like in the instance of registration
-        if not self.request.user.is_authenticated:
+        user = self.request.user
+        if not user.is_authenticated:
             return Section.objects.all()
-
-        # if the user is a superuser, return all sections
-        if self.request.user.is_superuser:
+        if user.is_superuser:
             return Section.objects.all()
-
-        if self.request.user.is_authenticated and hasattr(self.request.user, "teacher"):
-            # filter by teacher assignment
-            teacher_assignments = TeacherAssignment.objects.filter(
-                teacher=self.request.user
-            )
+        if hasattr(user, "student"):
+            return Section.objects.filter(pk=user.student.section_id)
+        if hasattr(user, "teacher"):
             return Section.objects.filter(
-                pk__in=teacher_assignments.values_list("section_id", flat=True)
-            )
-
-        # Return all sections for students or anonymous users
-        return Section.objects.all()
+                Q(teacherassignment__teacher=user) | Q(adviser=user)
+            ).distinct()
+        return Section.objects.none()
 
 
 class QuarterViewSet(viewsets.ModelViewSet):
     queryset = Quarter.objects.all()
     serializer_class = QuarterSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
 
 class TeacherAssignmentViewSet(viewsets.ModelViewSet):
     queryset = TeacherAssignment.objects.all()
     serializer_class = TeacherAssignmentSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated, IsTeacher]
 
-    def get_queryset(self):
-        # if the user is a superuser, return all teacher assignments
-        if self.request.user.is_superuser:
-            return TeacherAssignment.objects.all()
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated(), IsTeacher()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
-        # filter by teacher assignment
-        return TeacherAssignment.objects.filter(teacher=self.request.user)
+    def get_queryset(self):
+        user = self.request.user
+        queryset = TeacherAssignment.objects.select_related(
+            "teacher", "subject", "section"
+        )
+        if user.is_superuser:
+            return queryset.all()
+        return queryset.filter(teacher=user)
 
 
 class AnalysisDocumentStatisticViewSet(viewsets.ModelViewSet):
     serializer_class = AnalysisDocumentStatisticSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
+
     def get_queryset(self):
-        # get the analysis document id from the request
-        analysis_document_id = self.request.query_params.get(
-            "analysis_document_id", None
-        )
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if not analysis_document_id:
+            return AnalysisDocumentStatistic.objects.none()
+        documents = _document_queryset_for(self.request.user)
         return AnalysisDocumentStatistic.objects.filter(
-            analysis_document_id=analysis_document_id
+            analysis_document_id=analysis_document_id,
+            analysis_document__in=documents,
         )
 
 
 class FormativeAssessmentStatisticViewSet(viewsets.ModelViewSet):
     serializer_class = FormativeAssessmentStatisticSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
+
     def get_queryset(self):
-        # get the analysis document id from the request
-        analysis_document_id = self.request.query_params.get(
-            "analysis_document_id", None
-        )
-        return FormativeAssessmentStatistic.objects.filter(
-            analysis_document_id=analysis_document_id
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
+        if not analysis_document_id:
+            return FormativeAssessmentStatistic.objects.none()
+        documents = _document_queryset_for(self.request.user)
+        return FormativeAssessmentStatistic.objects.select_related("fa_topic").filter(
+            analysis_document_id=analysis_document_id,
+            analysis_document__in=documents,
         )
 
 
 class StudentScoresStatisticViewSet(viewsets.ModelViewSet):
     serializer_class = StudentScoresStatisticSerializer
-
-    # define the permissions
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [permissions.IsAuthenticated()]
+        return [permissions.IsAuthenticated(), IsAdminUser()]
 
     def get_queryset(self):
         user = self.request.user
-        queryset = StudentScoresStatistic.objects.all()
+        queryset = StudentScoresStatistic.objects.select_related(
+            "student", "analysis_document"
+        ).all()
 
-        analysis_document_id = self.request.query_params.get(
-            "analysis_document_id", None
-        )
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
         if analysis_document_id:
             queryset = queryset.filter(analysis_document_id=analysis_document_id)
 
+        if user.is_superuser:
+            return queryset
         if hasattr(user, "student"):
             return queryset.filter(student=user.student)
-        elif not user.is_superuser:
-            return queryset.filter(analysis_document__teacher=user)
-        return queryset
+        return queryset.filter(analysis_document__teacher=user)
 
 
 class ActualPostTestViewSet(viewsets.ModelViewSet):
-    queryset = ActualPostTest.objects.all()
     serializer_class = ActualPostTestSerializer
     permission_classes = [permissions.IsAuthenticated, IsTeacher]
 
     def get_queryset(self):
-        # Filter by analysis document if provided
-        analysis_document_id = self.request.query_params.get(
-            "analysis_document_id", None
-        )
+        user = self.request.user
+        queryset = ActualPostTest.objects.select_related(
+            "student", "analysis_document"
+        ).all()
+        if not user.is_superuser:
+            queryset = queryset.filter(analysis_document__teacher=user)
+        analysis_document_id = self.request.query_params.get("analysis_document_id")
         if analysis_document_id:
-            return ActualPostTest.objects.filter(
-                analysis_document_id=analysis_document_id
+            queryset = queryset.filter(analysis_document_id=analysis_document_id)
+        return queryset
+
+    def _validate_owned_document(self, serializer):
+        document = serializer.validated_data.get(
+            "analysis_document", getattr(serializer.instance, "analysis_document", None)
+        )
+        user = self.request.user
+        if document is not None and not user.is_superuser and document.teacher_id != user.pk:
+            raise PermissionDenied(
+                "You can only record post-test scores for your own analysis documents."
             )
-        return ActualPostTest.objects.all()
+        student = serializer.validated_data.get(
+            "student", getattr(serializer.instance, "student", None)
+        )
+        if document is not None and student is not None and student.section_id != document.section_id:
+            raise serializers.ValidationError(
+                {"student": "The student is not enrolled in this document's section."}
+            )
+
+    def perform_create(self, serializer):
+        self._validate_owned_document(serializer)
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._validate_owned_document(serializer)
+        serializer.save()
 
     @action(detail=False, methods=["post"])
     def bulk_upload(self, request):
         analysis_document_id = request.data.get("analysis_document_id")
-        scores = request.data.get(
-            "scores", []
-        )  # List of {lrn: ..., score: ..., max_score: ...}
-
+        scores = request.data.get("scores")
         if not analysis_document_id:
             return Response(
-                {"error": "analysis_document_id is required"},
+                {"detail": "analysis_document_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(scores, list) or not scores:
+            return Response(
+                {"detail": "scores must be a non-empty list."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            document = AnalysisDocument.objects.get(pk=analysis_document_id)
+        documents = AnalysisDocument.objects.filter(pk=analysis_document_id)
+        if not request.user.is_superuser:
+            documents = documents.filter(teacher=request.user)
+        document = documents.first()
+        if document is None:
+            return Response(
+                {"detail": "Analysis document not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-            created_objects = []
-            with transaction.atomic():
-                # Delete existing actual scores for this doc if any?
-                # Or just update? Let's update or create.
-                for score_item in scores:
-                    lrn = score_item.get("lrn")
-                    score = score_item.get("score")
-                    max_score = document.post_test_max_score or 1
+        max_score = document.post_test_max_score or DEFAULT_POST_TEST_MAX_SCORE
+        parsed_scores = {}
+        for index, item in enumerate(scores):
+            if not isinstance(item, dict):
+                return Response(
+                    {"detail": f"Row {index + 1}: each score must be an object."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            lrn = str(item.get("lrn") or "").strip()
+            if len(lrn) != 12:
+                return Response(
+                    {"detail": f"Row {index + 1}: a valid 12-digit LRN is required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if lrn in parsed_scores:
+                return Response(
+                    {"detail": f"Row {index + 1}: duplicate LRN '{lrn}'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            raw_score = item.get("score")
+            if isinstance(raw_score, bool) or raw_score is None:
+                return Response(
+                    {"detail": f"Row {index + 1}: score must be a number."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                score = float(raw_score)
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": f"Row {index + 1}: score must be a number."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not math.isfinite(score) or score < 0 or score > max_score:
+                return Response(
+                    {
+                        "detail": (
+                            f"Row {index + 1}: score must be between 0 and {max_score}."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            parsed_scores[lrn] = score
 
-                    student = Student.objects.get(lrn=lrn)
-
-                    status_val = "Pass" if score >= (max_score * 0.75) else "Fail"
-
-                    obj, created = ActualPostTest.objects.update_or_create(
-                        analysis_document=document,
-                        student=student,
-                        defaults={
-                            "score": score,
-                            "max_score": max_score,
-                            "status": status_val,
-                        },
+        students = {
+            student.lrn: student
+            for student in Student.objects.filter(
+                lrn__in=parsed_scores.keys(), section=document.section
+            )
+        }
+        missing = sorted(set(parsed_scores) - set(students))
+        if missing:
+            return Response(
+                {
+                    "detail": (
+                        "These LRNs are not enrolled in this document's section: "
+                        + ", ".join(missing)
                     )
-                    created_objects.append(obj)
-
-            return Response(
-                {"message": f"Successfully uploaded {len(created_objects)} scores"},
-                status=status.HTTP_201_CREATED,
-            )
-        except AnalysisDocument.DoesNotExist:
-            return Response(
-                {"error": "Document not found"}, status=status.HTTP_404_NOT_FOUND
-            )
-        except Student.DoesNotExist as e:
-            return Response(
-                {"error": f"Student not found: {str(e)}"},
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        except Exception as e:
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+
+        with transaction.atomic():
+            existing = {
+                actual.student_id: actual
+                for actual in ActualPostTest.objects.filter(
+                    analysis_document=document, student_id__in=list(students)
+                )
+            }
+            to_create = []
+            to_update = []
+            for lrn, score in parsed_scores.items():
+                status_value = "Pass" if score >= (max_score * 0.75) else "Fail"
+                actual = existing.get(lrn)
+                if actual is None:
+                    to_create.append(
+                        ActualPostTest(
+                            analysis_document=document,
+                            student=students[lrn],
+                            score=score,
+                            max_score=max_score,
+                            status=status_value,
+                        )
+                    )
+                else:
+                    actual.score = score
+                    actual.max_score = max_score
+                    actual.status = status_value
+                    to_update.append(actual)
+            if to_create:
+                ActualPostTest.objects.bulk_create(to_create)
+            if to_update:
+                ActualPostTest.objects.bulk_update(
+                    to_update, ["score", "max_score", "status"]
+                )
+
+        return Response(
+            {"message": f"Successfully uploaded {len(parsed_scores)} scores"},
+            status=status.HTTP_201_CREATED,
+        )
 
 
 
@@ -837,25 +986,31 @@ class AnalysisGroupViewSet(viewsets.ModelViewSet):
     ordering_fields = ["created_at"]
 
     def get_queryset(self):
-        if self.request.user.is_superuser:
-            return AnalysisGroup.objects.all().order_by("-created_at")
-        return AnalysisGroup.objects.filter(teacher=self.request.user).order_by(
-            "-created_at"
-        )
+        queryset = AnalysisGroup.objects.select_related("teacher").all()
+        if not self.request.user.is_superuser:
+            queryset = queryset.filter(teacher=self.request.user)
+        if self.action == "details":
+            queryset = queryset.prefetch_related(
+                "analysis_documents__subject",
+                "analysis_documents__quarter",
+                "analysis_documents__section",
+                "analysis_documents__teacher",
+                "analysis_documents__analysisdocumentstatistic_set",
+                "analysis_documents__studentscoresstatistic_set",
+                "analysis_documents__predictedscore_set",
+            )
+        return queryset.order_by("-created_at")
 
     def perform_create(self, serializer):
         serializer.save(teacher=self.request.user)
 
     @action(detail=True, methods=["get"])
     def details(self, request, pk=None):
-        try:
-            group = self.get_object()
-            serializer = AnalysisGroupDetailSerializer(group)
-            return Response(serializer.data)
-        except Exception as e:
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+        group = self.get_object()
+        serializer = AnalysisGroupDetailSerializer(
+            group, context=self.get_serializer_context()
+        )
+        return Response(serializer.data)
 
 
 """
@@ -913,100 +1068,19 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
 
     # create a new optional activity
     def create(self, request, *args, **kwargs):
-        try:
-            analysis_document_id = request.data.get("analysis_document_id")
-            activity_title = request.data.get("activity_title") or request.data.get(
-                "activity_name"
-            )
-            activity_description = request.data.get(
-                "activity_description"
-            ) or request.data.get("description")
-            activity_type = request.data.get("activity_type")
-            topic_id = request.data.get("topic")
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        if not data.get("activity_title") and data.get("activity_name"):
+            data["activity_title"] = data["activity_name"]
+        if not data.get("activity_description") and data.get("description"):
+            data["activity_description"] = data["description"]
 
-            if not all(
-                [
-                    analysis_document_id,
-                    activity_title,
-                    activity_description,
-                    activity_type,
-                    topic_id,
-                ]
-            ):
-                return Response(
-                    {"error": "All fields are required"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            analysis_document = AnalysisDocument.objects.get(
-                pk=analysis_document_id
-            )
-            topic = TestTopicMapping.objects.get(
-                pk=topic_id,
-                analysis_document=analysis_document,
-            )
-
-            optional_activity = OptionalActivity.objects.create(
-                analysis_document=analysis_document,
-                topic=topic,
-                activity_title=activity_title,
-                activity_description=activity_description,
-                activity_type=activity_type,
-                attempt_limit=request.data.get("attempt_limit", 1),
-            )
-
-            serializer = self.get_serializer(optional_activity)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-
-        except AnalysisDocument.DoesNotExist:
-            return Response(
-                {"error": "Analysis document not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-        except TestTopicMapping.DoesNotExist:
-            return Response(
-                {"error": "Topic mapping not found for this analysis document"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        except Exception as e:
-            logger.error(f"Error creating optional activity: {e}")
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-
-    def update(self, request, *args, **kwargs):
-        try:
-            optional_activity = self.get_object()
-            serializer = self.get_serializer(
-                optional_activity, data=request.data, partial=True
-            )
-            serializer.is_valid(raise_exception=True)
-            serializer.save()
-            return Response(serializer.data)
-        # validation error
-        except serializers.ValidationError as ve:
-            return Response(
-                {"error": ve.detail}, status=status.HTTP_400_BAD_REQUEST
-            )
-        except Exception as e:
-            logger.error(f"Error updating optional activity: {e}")
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-
-    def destroy(self, request, *args, **kwargs):
-        try:
-            optional_activity = self.get_object()
-            optional_activity.delete()
-            return Response(
-                {"message": "Optional activity deleted successfully"},
-                status=status.HTTP_204_NO_CONTENT,
-            )
-        except Exception as e:
-            logger.error(f"Error deleting optional activity: {e}")
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        optional_activity = serializer.save()
+        return Response(
+            self.get_serializer(optional_activity).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     @action(detail=False, methods=["post"], url_path="generate-remedial")
     def generate_remedial(self, request):
@@ -1203,101 +1277,115 @@ class OptionalActivityAttemptViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        attempt = self.get_object()
-        if attempt.score is not None:
-            return Response(
-                {"detail": "This attempt has already been submitted."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        answers = request.data.get("answers")
-        if not isinstance(answers, list):
-            return Response(
-                {"answers": "A list of answers is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        questions = list(
-            OptionalActivityQuestion.objects.filter(
-                optional_activity=attempt.optional_activity
-            )
-        )
-        if not questions:
-            return Response(
-                {"detail": "This activity does not have any questions yet."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        question_by_id = {question.question_id: question for question in questions}
-        answer_by_id = {}
-        for answer in answers:
-            if not isinstance(answer, dict):
-                return Response(
-                    {"answers": "Each answer must be an object."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            question_id = answer.get("question_id")
-            if type(question_id) is not int:
-                return Response(
-                    {"answers": "Each answer must include a valid question ID."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if question_id not in question_by_id or question_id in answer_by_id:
-                return Response(
-                    {"answers": "Answers must include each activity question once."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            answer_by_id[question_id] = answer
-
-        if set(answer_by_id) != set(question_by_id):
-            return Response(
-                {"answers": "Please answer every question before submitting."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        saved_answers = []
-        total_score = 0
-        for question in questions:
-            answer = answer_by_id[question.question_id]
-            if question.question_type == "short_answer":
-                submitted_answer = answer.get("answer_text", "")
-                if not isinstance(submitted_answer, str) or not submitted_answer.strip():
-                    return Response(
-                        {"answers": "Enter a response for each written question."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-            else:
-                submitted_answer = answer.get("answer_choice", "")
-                if not isinstance(submitted_answer, str):
-                    return Response(
-                        {"answers": "Choose an option for each question."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-                valid_choices = question.question_choices or (
-                    ["True", "False"] if question.question_type == "true_false" else []
-                )
-                if submitted_answer not in valid_choices:
-                    return Response(
-                        {"answers": "Choose one of the listed options."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-            is_correct = str(submitted_answer).strip().casefold() == str(
-                question.correct_answer
-            ).strip().casefold()
-            score_awarded = question.max_score if is_correct else 0
-            total_score += score_awarded
-            saved_answers.append(
-                OptionalActivityAnswer(
-                    optional_activity_question=question,
-                    optional_activity_attempt=attempt,
-                    student=request.user.student,
-                    answer_text=answer.get("answer_text"),
-                    answer_choice=answer.get("answer_choice"),
-                    score_awarded=score_awarded,
-                    is_correct=is_correct,
-                )
-            )
-
         with transaction.atomic():
+            attempt = get_object_or_404(
+                OptionalActivityAttempt.objects.select_for_update(),
+                pk=pk,
+                student=request.user.student,
+            )
+            if attempt.score is not None:
+                return Response(
+                    {"detail": "This attempt has already been submitted."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            answers = request.data.get("answers")
+            if not isinstance(answers, list):
+                return Response(
+                    {"answers": "A list of answers is required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            questions = list(
+                OptionalActivityQuestion.objects.filter(
+                    optional_activity=attempt.optional_activity
+                )
+            )
+            if not questions:
+                return Response(
+                    {"detail": "This activity does not have any questions yet."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            question_by_id = {
+                question.question_id: question for question in questions
+            }
+            answer_by_id = {}
+            for answer in answers:
+                if not isinstance(answer, dict):
+                    return Response(
+                        {"answers": "Each answer must be an object."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                question_id = answer.get("question_id")
+                if type(question_id) is not int:
+                    return Response(
+                        {"answers": "Each answer must include a valid question ID."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if (
+                    question_id not in question_by_id
+                    or question_id in answer_by_id
+                ):
+                    return Response(
+                        {"answers": "Answers must include each activity question once."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                answer_by_id[question_id] = answer
+
+            if set(answer_by_id) != set(question_by_id):
+                return Response(
+                    {"answers": "Please answer every question before submitting."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            saved_answers = []
+            total_score = 0
+            for question in questions:
+                answer = answer_by_id[question.question_id]
+                if question.question_type == "short_answer":
+                    submitted_answer = answer.get("answer_text", "")
+                    if (
+                        not isinstance(submitted_answer, str)
+                        or not submitted_answer.strip()
+                    ):
+                        return Response(
+                            {"answers": "Enter a response for each written question."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                else:
+                    submitted_answer = answer.get("answer_choice", "")
+                    if not isinstance(submitted_answer, str):
+                        return Response(
+                            {"answers": "Choose an option for each question."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    valid_choices = question.question_choices or (
+                        ["True", "False"]
+                        if question.question_type == "true_false"
+                        else []
+                    )
+                    if submitted_answer not in valid_choices:
+                        return Response(
+                            {"answers": "Choose one of the listed options."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                is_correct = str(submitted_answer).strip().casefold() == str(
+                    question.correct_answer
+                ).strip().casefold()
+                score_awarded = question.max_score if is_correct else 0
+                total_score += score_awarded
+                saved_answers.append(
+                    OptionalActivityAnswer(
+                        optional_activity_question=question,
+                        optional_activity_attempt=attempt,
+                        student=request.user.student,
+                        answer_text=answer.get("answer_text"),
+                        answer_choice=answer.get("answer_choice"),
+                        score_awarded=score_awarded,
+                        is_correct=is_correct,
+                    )
+                )
+
             OptionalActivityAnswer.objects.bulk_create(saved_answers)
             attempt.score = total_score
             attempt.save(update_fields=["score", "updated_at"])

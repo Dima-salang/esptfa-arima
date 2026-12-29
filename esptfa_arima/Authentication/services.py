@@ -1,17 +1,20 @@
 import logging
-import pandas as pd
-import random
-import string
 import re
+import secrets
+import string
+
+import pandas as pd
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.files.base import File
-from rest_framework.exceptions import ValidationError as DRFValidationError
-from Test_Management.models import Section
-from .models import Teacher, Student
-from model_types import ACC_TYPE
 from django.db import transaction
+from rest_framework.exceptions import ValidationError as DRFValidationError
+
+from Test_Management.models import Section
+from model_types import ACC_TYPE
+
+from .models import Student, Teacher
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,7 @@ def login_user(username, password):
 
 # registers a user and determines whether they are a teacher or not
 # uses lrn=None as a default value if the user is not a student
+@transaction.atomic
 def register_user(
     username,
     password,
@@ -69,23 +73,19 @@ def register_user(
     elif acc_type_enum == ACC_TYPE.STUDENT:
         if section_id is None:
             logger.error(f"Registration failed for {username}: Section ID missing.")
-            user.delete()  # Cleanup if validation failed late
             raise ValidationError("Section ID is required for student registration")
         try:
             section = Section.objects.get(section_id=section_id)
-        except Section.DoesNotExist:
+        except Section.DoesNotExist as exc:
             logger.error(
                 f"Registration failed for {username}: Section {section_id} not found."
             )
-            user.delete()  # Cleanup
-            raise ValidationError("Section does not exist")
+            raise ValidationError("Section does not exist") from exc
 
-        # check if there is already an existing student record globally by LRN
+        # Check if there is already an existing student record globally by LRN.
         student_obj = Student.objects.filter(lrn=lrn).first()
-
         if student_obj:
             if student_obj.user_id is None:
-                # Link the existing unlinked student record to this user
                 student_obj.user_id = user
                 student_obj.first_name = first_name
                 student_obj.middle_name = middle_name
@@ -95,16 +95,13 @@ def register_user(
                     f"Successfully linked existing student record {lrn} to user {username}"
                 )
             else:
-                # Record is already taken by another user
                 logger.warning(
                     f"Registration failed for {username}: LRN {lrn} already taken."
                 )
-                user.delete()
                 raise ValidationError(
                     "A student with this LRN is already registered with another account."
                 )
         else:
-            # No existing record, create a new one
             Student.objects.create(
                 user_id=user,
                 lrn=lrn,
@@ -128,8 +125,7 @@ def generate_credentials(first_name, middle_name, last_name):
     last_cleaned = re.sub(r"[^a-zA-Z0-9]", "", last_name).lower()
 
     base_username = f"{first_initials}{middle_initials}{last_cleaned}"
-
-    random_digits = "".join(random.choices(string.digits, k=6))
+    random_digits = "".join(secrets.choice(string.digits) for _ in range(6))
     password = f"{last_cleaned}{random_digits}"
 
     return base_username, password
@@ -145,6 +141,7 @@ def generate_unique_username(base_username):
 
 
 # processing csv for bulk import
+@transaction.atomic
 def process_csv_import(file: File, allowed_section: Section = None) -> None:
     try:
         # read the file (supports both CSV and Excel)
@@ -178,13 +175,16 @@ def process_csv_import(file: File, allowed_section: Section = None) -> None:
 
         # Normalize column names to lowercase and strip whitespace
         students_csv.columns = students_csv.columns.str.strip().str.lower()
-        validated_csv = validate_csv(students_csv)
+        validated_csv = validate_csv(
+            students_csv, require_section=allowed_section is None
+        )
 
         # get the sections dictionary if allowed_section is not fixed
         sections_dict = {}
         if not allowed_section:
             sections_dict = get_sections_dict()
 
+        existing_lrns = set(Student.objects.values_list("lrn", flat=True))
         students_data = []
         seen_lrns = set()
 
@@ -232,12 +232,15 @@ def process_csv_import(file: File, allowed_section: Section = None) -> None:
                     else ""
                 )
                 last_name = str(row["last_name"]).strip()
-
-                # see if student already exists
-                student_obj = Student.objects.filter(lrn=lrn).first()
-                if student_obj:
+                if not first_name or not last_name:
                     raise DRFValidationError(
-                        f"Row {index + 1}:LRN '{lrn}' already exists"
+                        f"Row {index + 1}: First name and last name are required"
+                    )
+
+                # See if student already exists (prefetched to avoid per-row queries).
+                if lrn in existing_lrns:
+                    raise DRFValidationError(
+                        f"Row {index + 1}: LRN '{lrn}' already exists"
                     )
 
                 base_username, initial_password = generate_credentials(
@@ -290,8 +293,10 @@ def process_csv_import(file: File, allowed_section: Section = None) -> None:
         raise ValidationError(str(e))
 
 
-def validate_csv(df: pd.DataFrame) -> pd.DataFrame:
-    required_columns = ["lrn", "first_name", "middle_name", "last_name", "section"]
+def validate_csv(df: pd.DataFrame, require_section: bool = True) -> pd.DataFrame:
+    required_columns = ["lrn", "first_name", "middle_name", "last_name"]
+    if require_section:
+        required_columns.append("section")
     if not all(col in df.columns for col in required_columns):
         raise DRFValidationError(
             f"Excel file must have the following columns: {', '.join(required_columns)}"
@@ -314,15 +319,20 @@ def get_sections_dict() -> dict:
 
 # manual importing of students
 # accepts an array of students to be created
+@transaction.atomic
 def process_manual_import(
     students: list[dict], allowed_section: Section = None
 ) -> None:
     try:
+        if not isinstance(students, list):
+            raise DRFValidationError("Students must be provided as a list.")
+
         sections_dict = {}
         if not allowed_section:
             sections = Section.objects.all()
             sections_dict = {section.section_id: section for section in sections}
 
+        existing_lrns = set(Student.objects.values_list("lrn", flat=True))
         students_data = []
         seen_lrns = set()
         # loop through the students and prepare them
@@ -346,9 +356,13 @@ def process_manual_import(
                         f"Row {index + 1}: Duplicate LRN '{lrn}' found in the import list."
                     )
                 seen_lrns.add(lrn)
-                first_name = str(student.get("first_name")).strip()
+                first_name = str(student.get("first_name") or "").strip()
                 middle_name = str(student.get("middle_name", "") or "").strip()
-                last_name = str(student.get("last_name")).strip()
+                last_name = str(student.get("last_name") or "").strip()
+                if not first_name or not last_name:
+                    raise DRFValidationError(
+                        f"Row {index + 1}: First name and last name are required"
+                    )
 
                 if allowed_section:
                     section = allowed_section
@@ -366,8 +380,8 @@ def process_manual_import(
                             f"Row {index + 1}: Section '{section_input}' does not exist"
                         )
 
-                # Check for existing student
-                if Student.objects.filter(lrn=lrn).exists():
+                # Check for existing student (prefetched).
+                if lrn in existing_lrns:
                     raise DRFValidationError(
                         f"Row {index + 1}: Student with LRN '{lrn}' already exists"
                     )

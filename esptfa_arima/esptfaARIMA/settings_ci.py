@@ -1,8 +1,8 @@
 from pathlib import Path
 import os
 from dotenv import load_dotenv
-import sentry_sdk
-from datetime import timedelta, datetime
+from django.core.exceptions import ImproperlyConfigured
+from datetime import timedelta
 
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -56,10 +56,21 @@ EVENTSTREAM_REDIS = {
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 AI_MODEL_ENCRYPTION_KEY = os.getenv("AI_MODEL_ENCRYPTION_KEY")
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+if not SECRET_KEY:
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY must be set in the environment or in .env."
+    )
 
-ALLOWED_HOSTS = ["*"]
+# SECURITY WARNING: don't run with debug turned on in production!
+DEBUG = os.getenv("DJANGO_DEBUG", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv(
+        "DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,testserver"
+    ).split(",")
+    if host.strip()
+]
 
 # JWT
 SIMPLE_JWT = {
@@ -70,7 +81,10 @@ SIMPLE_JWT = {
     "AUTH_COOKIE": "access",  # Cookie name for access token
     "AUTH_COOKIE_REFRESH": "refresh",  # Cookie name for refresh token
     "AUTH_COOKIE_HTTP_ONLY": True,  # HttpOnly
-    "AUTH_COOKIE_SECURE": False,  # Set to True in production (HTTPS)
+    "AUTH_COOKIE_SECURE": os.getenv("DJANGO_SECURE_COOKIES", "false")
+    .strip()
+    .lower()
+    in {"1", "true", "yes", "on"},
     "AUTH_COOKIE_SAMESITE": "Lax",
 }
 
@@ -142,8 +156,15 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "Authentication.authentication.CookieJWTAuthentication",
     ],
-    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+    ],
+    "DEFAULT_PAGINATION_CLASS": "esptfaARIMA.pagination.StandardResultsSetPagination",
     "PAGE_SIZE": 60,
+    "DEFAULT_THROTTLE_RATES": {
+        "login": "20/min",
+        "token_refresh": "60/min",
+    },
 }
 
 # Database

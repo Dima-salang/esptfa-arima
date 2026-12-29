@@ -1,5 +1,3 @@
-import os
-
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -11,9 +9,7 @@ class EncryptedTextField(models.TextField):
 
     @staticmethod
     def _fernet():
-        key = getattr(settings, "AI_MODEL_ENCRYPTION_KEY", None) or os.environ.get(
-            "AI_MODEL_ENCRYPTION_KEY"
-        )
+        key = getattr(settings, "AI_MODEL_ENCRYPTION_KEY", None)
         if not key:
             raise ImproperlyConfigured(
                 "Set AI_MODEL_ENCRYPTION_KEY to a Fernet key before storing or "
