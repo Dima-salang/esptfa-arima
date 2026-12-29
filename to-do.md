@@ -4,16 +4,13 @@
   - 5-10 questions per topic
   - generated for support learners.
   - when to generate?
-    - generate at generation of report?
-      - slower
-  - how to generate?
-    - litellm?
-      - easier integration
-    - bundle all topics and generate at bulk?
+    - generate at generation of report
   - show at dashboard who has taken their remedial activity and those who haven't
   - show at student test result view
   - need testing interface for student
   - need editing interface for teacher to edit and check the questions for the remedial activity
+    - have option for regeneration
+  - ai model crud in admin interface
 
 
 Sprint
