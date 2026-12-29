@@ -22,6 +22,7 @@ from utils.insights import get_visualization_insights, get_gemini_insights
 logger = logging.getLogger("arima_model")
 import pandas as pd
 from rest_framework import viewsets, permissions, status, filters
+from rest_framework.exceptions import PermissionDenied
 from .permissions.permissions import IsTeacher
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -873,8 +874,21 @@ class OptionalActivityViewSet(viewsets.ModelViewSet):
             return [permissions.IsAuthenticated()]
         return super().get_permissions()
 
+    def get_serializer_class(self):
+        include_questions = self.request.query_params.get(
+            "include_questions", ""
+        ).lower() in {"1", "true"}
+        if self.action in ["list", "retrieve"] and include_questions:
+            return OptionalActivityWithQuestionsSerializer
+        return OptionalActivitySerializer
+
     def get_queryset(self):
         queryset = OptionalActivity.objects.all()
+        include_questions = self.request.query_params.get(
+            "include_questions", ""
+        ).lower() in {"1", "true"}
+        if include_questions:
+            queryset = queryset.prefetch_related("activity_questions")
 
         if hasattr(self.request.user, "student"):
             queryset = queryset.filter(
@@ -1317,6 +1331,18 @@ class OptionalActivityQuestionViewSet(viewsets.ModelViewSet):
         return queryset.filter(
             optional_activity__analysis_document__teacher=self.request.user
         )
+
+    def perform_create(self, serializer):
+        activity = serializer.validated_data["optional_activity"]
+        user = self.request.user
+        if (
+            not user.is_superuser
+            and activity.analysis_document.teacher_id != user.pk
+        ):
+            raise PermissionDenied(
+                "You can only add questions to your own activities."
+            )
+        serializer.save()
 
 
 class OptionalActivityAnswerViewSet(viewsets.ModelViewSet):
